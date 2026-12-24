@@ -2103,8 +2103,8 @@ mod tests {
         ];
         for (mode, want) in cases {
             let mut m = test_machine(vec![0u8; 0x8000]);
-            for i in 0..8 {
-                m.wram[i] = i as u8;
+            for (i, b) in m.wram[..8].iter_mut().enumerate() {
+                *b = i as u8;
             }
             // $2126-$2129 (window positions) are plain one-byte registers.
             m.ppu.wh = [0xEE; 4];
@@ -2125,8 +2125,8 @@ mod tests {
     #[test]
     fn dma_past_the_end_of_oam_mirrors_the_high_table() {
         let mut m = test_machine(vec![0u8; 0x8000]);
-        for i in 0..0x400 {
-            m.wram[i] = (i >> 2) as u8;
+        for (i, b) in m.wram[..0x400].iter_mut().enumerate() {
+            *b = (i >> 2) as u8;
         }
         write_all(&mut m, &[
             (0x4300, 0), (0x4301, 0x04), (0x4302, 0), (0x4303, 0), (0x4304, 0x7E),

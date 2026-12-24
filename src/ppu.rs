@@ -2415,9 +2415,9 @@ mod tests {
         p.m7_sel = 0xC0; // outside the map: tile 0
         p.bg_sc[0] = 0x40;
         p.vram[0x4000..0x4400].fill(5 << 10);
-        for i in 0..64 {
+        for (i, word) in p.vram[..64].iter_mut().enumerate() {
             let plane = |n: usize| if pixel & (1 << n) != 0 { 0xFF } else { 0 };
-            p.vram[i] = if mode == 7 {
+            *word = if mode == 7 {
                 (pixel as u16) << 8
             } else {
                 let pair = i / 8 % 4 * 2;
@@ -2548,9 +2548,7 @@ mod tests {
             let mut p = noise(1, 21);
             p.setini = setini | if overscan { 4 } else { 0 };
             p.tm |= 0x10;
-            for b in 0..4 {
-                p.bg_vofs[b] = 30 + vofs;
-            }
+            p.bg_vofs.fill(30 + vofs);
             p.oam[..512].as_chunks_mut::<4>().0.fill([0, 0xF0, 0, 0]);
             p.oam[..4].copy_from_slice(&[9, 217 + 8 - vofs as u8, 3, 0x30]);
             p.begin_frame();

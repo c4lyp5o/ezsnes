@@ -215,14 +215,14 @@ impl Dsp {
             0x2C => self.echo.volume[0] = data as i8,
             0x3C => self.echo.volume[1] = data as i8,
             0x4C => {
-                for n in 0..8 {
-                    self.voice[n].keyon = data & (1 << n) != 0;
-                    self.voice[n]._keylatch = data & (1 << n) != 0;
+                for (n, voice) in self.voice.iter_mut().enumerate() {
+                    voice.keyon = data & (1 << n) != 0;
+                    voice._keylatch = data & (1 << n) != 0;
                 }
             }
             0x5C => {
-                for n in 0..8 {
-                    self.voice[n].keyoff = data & (1 << n) != 0;
+                for (n, voice) in self.voice.iter_mut().enumerate() {
+                    voice.keyoff = data & (1 << n) != 0;
                 }
             }
             0x6C => {
@@ -233,26 +233,26 @@ impl Dsp {
             }
             0x7C => {
                 // ENDX: always cleared on write.
-                for n in 0..8 {
-                    self.voice[n]._end = false;
+                for voice in &mut self.voice {
+                    voice._end = false;
                 }
                 self.registers[0x7C] = 0;
             }
             0x0D => self.echo.feedback = data as i8,
             0x2D => {
-                for n in 0..8 {
-                    self.voice[n].modulate = data & (1 << n) != 0;
+                for (n, voice) in self.voice.iter_mut().enumerate() {
+                    voice.modulate = data & (1 << n) != 0;
                 }
                 self.voice[0].modulate = false;
             }
             0x3D => {
-                for n in 0..8 {
-                    self.voice[n].noise = data & (1 << n) != 0;
+                for (n, voice) in self.voice.iter_mut().enumerate() {
+                    voice.noise = data & (1 << n) != 0;
                 }
             }
             0x4D => {
-                for n in 0..8 {
-                    self.voice[n].echo = data & (1 << n) != 0;
+                for (n, voice) in self.voice.iter_mut().enumerate() {
+                    voice.echo = data & (1 << n) != 0;
                 }
             }
             0x5D => self.brr.bank = data,
