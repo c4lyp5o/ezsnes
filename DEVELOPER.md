@@ -159,7 +159,7 @@ The fixtures are built from the SingleStepTests JSON slices with
 | `state` | Little-endian save-state reader/writer |
 | `rewind` | The last 15 seconds: one whole snapshot, and the bytes in which each older one differs |
 | `video` | Picture filters, on the CPU across threads |
-| `pace` | Holding the game to a frame rate, and the fast-forward speeds |
+| `pace` | Holding the game to a frame rate or to the screen's refresh, and the fast-forward speeds |
 | `frame`, `present`, `cli` | The finished picture and PNG output, the optional window, the argument parser |
 | `ui` | The menus and front end: `fb`, `font`, `draw`, `widgets`, `config`, `audio`, `pad`; `gamepad` and `app` behind `--features window` |
 

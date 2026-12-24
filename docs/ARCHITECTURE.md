@@ -50,7 +50,10 @@ is the only place that connects the blocks:
 - `cheat`: reads cheat codes, and keeps a game's list and its menu for both
   apps. `Machine::set_cheats` writes the RAM ones before every frame and
   changes the ROM image for the others, until the next call.
-- `video`: the picture filters. `pace`: the frame-rate cap and speeds.
+- `video`: the picture filters. `pace`: the frame-rate cap and speeds, and
+  `Refresh`, which follows a screen whose rate is within 0.5% of a multiple of
+  the game's. The Android app feeds it the choreographer's refresh times; the
+  sound's own steering takes up the difference.
 - `ui`: the self-drawn launcher, ROM browser, pause menu, save slots, settings
   and live audio. Widgets and the 5x7 font are in-crate. `ui::app` is a state
   machine that knows no window; its `run` loop owns the window, gamepads and

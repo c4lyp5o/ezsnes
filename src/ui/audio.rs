@@ -531,14 +531,19 @@ mod tests {
     /// 4 ms late, to a card that takes 20 ms at a time, as phones do.
     #[test]
     fn full_speed_does_not_wobble() {
+        // The SNES's own speed, and that of the screens the game follows.
+        [60.0988, 60.0, 59.94].into_iter().for_each(steady_at);
+    }
+
+    fn steady_at(fps: f64) {
         let mut s = Stream::default();
         let (mut out, mut block) = (Vec::new(), [[0.0; 2]; 960]);
         let (mut made, mut frame, mut next, mut dice) = (0, 0, 0.0, 1u32);
         for k in 0..600 {
             while next <= f64::from(k) * 0.02 {
                 frame += 1;
-                let time = f64::from(frame) / 60.0988;
-                let upto = (time * RATE) as i32;
+                let time = f64::from(frame) / fps;
+                let upto = (time * RATE * fps / 60.0988) as i32;
                 let tone = |n| (f64::from(n) / RATE * 1000.0 * std::f64::consts::TAU).sin();
                 let new: Vec<i16> = (made..upto).flat_map(|n| [(tone(n) * 16000.0) as i16; 2]).collect();
                 s.feed(&new);
@@ -556,7 +561,9 @@ mod tests {
             .collect();
         let long = ups.windows(51).map(|w| w[50] - w[0]);
         let (lo, hi) = long.fold((f64::MAX, 0.0f64), |(a, b), v| (a.min(v), b.max(v)));
-        assert!(hi / lo < 1.006, "{lo}..{hi}");
+        assert!(hi / lo < 1.006, "{fps}: {lo}..{hi}");
+        assert!(longest_quiet(tail) < 20, "a gap at {fps}");
+        assert!((s.queue.len() as f64 / TARGET - 1.0).abs() < 0.6, "{fps}: {} waiting", s.queue.len());
     }
 
     /// Between two samples of a high tone is that tone and nothing else.

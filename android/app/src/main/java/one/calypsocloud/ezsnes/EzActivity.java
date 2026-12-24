@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.text.InputType;
+import android.view.Display;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -56,12 +57,41 @@ public class EzActivity extends NativeActivity {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(lp);
         }
+        preferEvenRefresh();
         immersive();
         if (Build.VERSION.SDK_INT >= 33) {
             // Back pauses the game or leaves a menu; native code decides,
             // and calls finish() when there is nothing to go back to.
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, backs::incrementAndGet);
+        }
+    }
+
+    /**
+     * The game makes 60 frames a second, which a screen at 90 or 144 Hz cannot
+     * show evenly. If this one has such rates, ask for its lowest multiple of 60.
+     */
+    @SuppressWarnings("deprecation")
+    private void preferEvenRefresh() {
+        Display display = getWindowManager().getDefaultDisplay();
+        Display.Mode now = display.getMode();
+        Display.Mode best = null;
+        boolean uneven = false;
+        for (Display.Mode m : display.getSupportedModes()) {
+            if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight()) {
+                continue;
+            }
+            float times = m.getRefreshRate() / 60;
+            if (Math.round(times) < 1 || Math.abs(times / Math.round(times) - 1) > 0.005f) {
+                uneven = true;
+            } else if (best == null || m.getRefreshRate() < best.getRefreshRate()) {
+                best = m;
+            }
+        }
+        if (uneven && best != null) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.preferredDisplayModeId = best.getModeId();
+            getWindow().setAttributes(lp);
         }
     }
 

@@ -9,7 +9,7 @@ use ezsnes::cartridge::Cartridge;
 use ezsnes::cheat::{Cheats, Choice};
 use ezsnes::frame::{HEIGHT as SNES_H, WIDTH as SNES_W};
 use ezsnes::machine::{Button, Machine};
-use ezsnes::pace::{SNES_FPS, Pacer, next_speed, speed_label};
+use ezsnes::pace::{SNES_FPS, Pacer, Refresh, next_speed, speed_label};
 use ezsnes::ui::config::write_file;
 use ezsnes::ui::draw::{self, color};
 use ezsnes::ui::fb::Framebuffer;
@@ -133,6 +133,11 @@ pub struct App {
     /// The "How to play" card is up; the game waits under it.
     tips: bool,
     pacer: Pacer,
+    /// The screen's refreshes, and the frames they ask for while the game
+    /// goes by them and not by `pacer`.
+    refresh: Refresh,
+    refreshed_at: Instant,
+    owed: Option<u64>,
     touches: Vec<(i32, f32, f32)>,
     /// Where a touch on a menu started, for dragging through long lists.
     drag: Option<(i32, f32, f32)>,
@@ -197,6 +202,9 @@ impl App {
             speed: 1,
             tips: false,
             pacer: Pacer::new(SNES_FPS),
+            refresh: Refresh::default(),
+            refreshed_at: Instant::now(),
+            owed: None,
             touches: Vec::new(),
             drag: None,
             keys: 0,
@@ -341,6 +349,7 @@ impl App {
     fn set_speed(&mut self, speed: u32) {
         self.speed = speed;
         self.pacer = Pacer::new(SNES_FPS * speed as f64);
+        self.owed = None;
     }
 
     fn step_speed(&mut self) {
@@ -397,16 +406,42 @@ impl App {
         self.pacer.reset();
     }
 
-    /// Run the frames that are due, if a game is playing.
-    pub fn tick(&mut self) {
+    /// The screen refreshed, at `at` nanoseconds on its clock.
+    pub fn refreshed(&mut self, at: i64) {
+        self.refreshed_at = Instant::now();
+        let due = self.refresh.at(at).filter(|_| self.speed == 1);
+        if due.is_none() && self.owed.is_some() {
+            self.pacer.reset();
+        }
+        self.owed = due.map(|n| n + self.owed.unwrap_or(0));
+    }
+
+    /// The game goes by the screen: there is nothing to do before the next
+    /// [`App::refreshed`].
+    pub fn follows_screen(&self) -> bool {
+        self.owed.is_some()
+    }
+
+    /// Run the frames that are due, if a game is playing. Returns whether
+    /// there is a new picture.
+    pub fn tick(&mut self) -> bool {
         if self.screen != Screen::Playing || self.tips {
-            return;
+            return false;
+        }
+        if self.owed.is_some() && self.refreshed_at.elapsed() > Duration::from_millis(250) {
+            // The refreshes stopped coming.
+            self.owed = None;
+            self.pacer.reset();
         }
         let pad = self.pad();
-        let Some(m) = self.machine.as_mut() else { return };
+        let Some(m) = self.machine.as_mut() else { return false };
         m.set_joypad(pad, 0);
         // A few frames at most per pass, so input stays fresh at any speed.
-        let due = self.pacer.due().min(2 + 2 * u64::from(self.speed));
+        let due = match &mut self.owed {
+            Some(owed) => std::mem::take(owed),
+            None => self.pacer.due(),
+        };
+        let due = due.min(2 + 2 * u64::from(self.speed));
         for _ in 0..due {
             m.run_frame();
         }
@@ -422,11 +457,12 @@ impl App {
         if self.battery_checked.elapsed() >= Duration::from_secs(2) {
             self.flush_battery();
         }
+        due > 0
     }
 
     /// Sleep until the next frame is due (only while playing).
     pub fn wait(&mut self) {
-        if self.playing() {
+        if self.playing() && !self.follows_screen() {
             self.pacer.wait();
         }
     }
@@ -1297,6 +1333,48 @@ mod tests {
         assert_eq!(app.speed, 2);
         app.boot(&rom, false);
         assert_eq!(app.speed, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_game_at_normal_speed_follows_the_screen() {
+        let dir = temp_store("screen");
+        let rom = tiny_rom(&dir);
+        let mut app = App::new(dir.clone(), (540, 1200));
+        app.settings.tips_seen = true;
+        app.boot(&rom, false);
+        let mut at = 0;
+        let mut refresh = |app: &mut App, n: u32| {
+            for _ in 0..n {
+                at += 16_666_667;
+                app.refreshed(at);
+            }
+        };
+        let frames = |app: &App| app.machine.as_ref().unwrap().frame_count;
+        refresh(&mut app, 20);
+        assert!(app.follows_screen());
+        app.tick();
+        // One frame to a refresh, whatever the time, and none between.
+        for _ in 0..30 {
+            let before = frames(&app);
+            refresh(&mut app, 1);
+            assert!(app.tick());
+            assert!(!app.tick());
+            assert_eq!(frames(&app), before + 1);
+        }
+        // Faster than that it goes by the clock; then back.
+        app.step_speed();
+        refresh(&mut app, 1);
+        assert!(!app.follows_screen());
+        app.set_speed(1);
+        refresh(&mut app, 1);
+        assert!(app.follows_screen());
+        // A screen that says no more does not stop the game.
+        std::thread::sleep(Duration::from_millis(300));
+        app.tick();
+        assert!(!app.follows_screen());
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(app.tick());
         let _ = std::fs::remove_dir_all(dir);
     }
 

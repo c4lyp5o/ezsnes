@@ -36,7 +36,10 @@ fn android_main(android: AndroidApp) {
         // Flat out while a game runs (the pacer sleeps between frames);
         // otherwise wake a few times a second for the picker and toasts.
         let playing = resumed && window.is_some() && app.as_ref().is_some_and(App::playing);
-        let timeout = Some(if playing { Duration::ZERO } else { Duration::from_millis(50) });
+        // While the game follows the screen, its next refresh ends the wait.
+        let follows = app.as_ref().is_some_and(App::follows_screen);
+        let timeout = Some(if playing && !follows { Duration::ZERO } else { Duration::from_millis(50) });
+        vsync::want(playing);
         android.poll_events(timeout, |event| {
             let PollEvent::Main(main) = event else { return };
             match main {
@@ -127,12 +130,19 @@ fn android_main(android: AndroidApp) {
             sound = None;
         }
 
-        app.tick();
+        if let Some(at) = vsync::take() {
+            app.refreshed(at);
+        }
+        let new_picture = app.tick();
         let samples = app.take_samples();
         if let Some(s) = &sound
             && !samples.is_empty()
         {
             s.feed(&samples);
+        }
+        if app.playing() && app.follows_screen() && !new_picture {
+            // A second copy of the last picture would only queue up.
+            continue;
         }
         present(win, app.draw());
         app.wait();
@@ -231,6 +241,47 @@ fn input(app: &mut App, event: &InputEvent, (sx, sy): (f32, f32), back_by_callba
             InputStatus::Handled
         }
         _ => InputStatus::Unhandled,
+    }
+}
+
+/// When the screen refreshes, from Android's choreographer. It calls back on
+/// this thread, from inside `poll_events`, which then returns.
+mod vsync {
+    use std::ffi::{c_long, c_void};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+
+    /// The refresh not taken yet, 0 for none; whether the next one is asked
+    /// for, and whether to go on asking.
+    static AT: AtomicI64 = AtomicI64::new(0);
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static WANTED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn refreshed(at: c_long, _: *mut c_void) {
+        AT.store(at, Relaxed);
+        ASKED.store(false, Relaxed);
+        // Ask again now: after a frame that took too long, the next refresh
+        // would be gone, and half the frames with it.
+        want(WANTED.load(Relaxed));
+    }
+
+    /// Whether to be told of every refresh.
+    pub fn want(wanted: bool) {
+        WANTED.store(wanted, Relaxed);
+        if !wanted || ASKED.swap(true, Relaxed) {
+            return;
+        }
+        // SAFETY: the main thread has a looper, which the choreographer
+        // needs; the callback takes no data and lives for ever.
+        unsafe {
+            let choreographer = ndk_sys::AChoreographer_getInstance();
+            if !choreographer.is_null() {
+                ndk_sys::AChoreographer_postFrameCallback(choreographer, Some(refreshed), std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub fn take() -> Option<i64> {
+        Some(AT.swap(0, Relaxed)).filter(|&at| at != 0)
     }
 }
 
