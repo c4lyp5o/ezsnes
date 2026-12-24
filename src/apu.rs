@@ -266,6 +266,12 @@ impl SpcBus for Apu {
     fn write(&mut self, addr: u16, value: u8) {
         self.bus_cycles += 1;
         if addr & 0xFFF0 != 0x00F0 {
+            // Star Fox renews its samples while they play. Below $0200 are
+            // variables and the stack, written far more often. An instruction
+            // that is late already will be undone.
+            if addr >= 0x0200 && !self.late {
+                self.sync_dsp();
+            }
             self.ram[addr as usize] = value;
             return;
         }
@@ -482,6 +488,16 @@ mod tests {
         apu.write(0xF2, 0x8C);
         apu.write(0xF3, 0x11);
         assert_eq!(apu.read(0xF3), 0x55);
+        // It reads samples and echo from memory, but not where the variables are.
+        let ticks = apu.dsp.ticks;
+        apu.write(0x0150, 1);
+        assert_eq!(apu.dsp.ticks, ticks);
+        apu.write(0xFE00, 1);
+        assert_eq!(apu.dsp.ticks, ticks + 2);
+        apu.late = true;
+        apu.write(0xFE00, 2);
+        assert_eq!(apu.dsp.ticks, ticks + 2);
+        apu.late = false;
         // Too close to the end of the budget: later, and nothing happens yet.
         apu.write(0xF2, 0x0C);
         apu.limit = apu.bus_cycles + 2;

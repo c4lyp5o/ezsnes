@@ -178,8 +178,8 @@ schedule, 12-sample voice buffer, BRR IIR filters, Gaussian interpolation,
 ADSR/GAIN envelope counters, noise LFSR, and the echo/FIR loop. One sample is
 produced per 32 SPC700 cycles (32,040 Hz) and queued. The DSP works a whole
 sample at a time, but is first brought up to the current tick whenever the
-SPC700 uses $F3 (`Apu::sync_dsp`), so a register change counts from its own
-cycle. Its writes to plain RAM are not synchronised that way.
+SPC700 uses $F3 or writes to RAM from $0200 up (`Apu::sync_dsp`), so a change
+counts from its own cycle. Star Fox renews its samples while they play.
 
 A DMA can end well inside the next frame. `line_cycles` carries that time
 over; the sound chip has already had it, so dropping it speeds the music up.
