@@ -15,7 +15,8 @@
 //! offset-per-tile (modes 2/4/6), true 512-pixel hi-res (modes 5/6, tile
 //! pairs and main/sub dot interleave), pseudo-hires, mosaic, direct colour,
 //! interlace (448 lines, one field per frame), and mid-scanline register
-//! effects. Not implemented: dot-exact PPU timing, the 239-line picture.
+//! effects. Of a 239-line picture the middle 224 lines are kept, as a TV
+//! shows them. Not implemented: dot-exact PPU timing.
 
 pub const SCREEN_W: usize = 256;
 /// Modes 5 and 6 draw 512 pixels across (main screen on odd half-pixels,
@@ -23,6 +24,10 @@ pub const SCREEN_W: usize = 256;
 /// active width is `Ppu::display_width()`.
 pub const HIRES_W: usize = 512;
 pub const SCREEN_H: usize = 224;
+/// Lines the PPU draws in overscan mode (SETINI bit 2), and how many of them
+/// are above the part that is kept.
+const OVERSCAN_H: usize = 239;
+const OVERSCAN_TOP: usize = 8;
 /// Lines of an interlaced picture: two fields, drawn in turn.
 pub const TALL_H: usize = SCREEN_H * 2;
 pub const VRAM_WORDS: usize = 0x8000;
@@ -192,8 +197,8 @@ struct SpriteLines {
     first: u8,
     /// The first [`MAX_OBJS`] sprites on each line, front to back; the
     /// hardware ignores the rest.
-    list: [[u8; MAX_OBJS]; SCREEN_H],
-    count: [u8; SCREEN_H],
+    list: [[u8; MAX_OBJS]; OVERSCAN_H],
+    count: [u8; OVERSCAN_H],
 }
 
 impl SpriteLines {
@@ -207,7 +212,7 @@ impl SpriteLines {
         self.sizes = sizes;
         self.first = first;
         self.oam = *oam;
-        self.count = [0; SCREEN_H];
+        self.count = [0; OVERSCAN_H];
         for n in 0..128 {
             let i = (first as usize + n) & 127;
             let high = oam[0x200 + i / 4] >> ((i & 3) * 2);
@@ -221,7 +226,7 @@ impl SpriteLines {
             let top = oam[i * 4 + 1] as usize;
             for line in top..top + height as usize {
                 let line = line & 0xFF;
-                if line < SCREEN_H && (self.count[line] as usize) < MAX_OBJS {
+                if line < OVERSCAN_H && (self.count[line] as usize) < MAX_OBJS {
                     self.list[line][self.count[line] as usize] = i as u8;
                     self.count[line] += 1;
                 }
@@ -262,8 +267,8 @@ impl Scratch {
                 oam: [0; 544],
                 sizes: 0xFF, // no such value: built on first use
                 first: 0,
-                list: [[0; MAX_OBJS]; SCREEN_H],
-                count: [0; SCREEN_H],
+                list: [[0; MAX_OBJS]; OVERSCAN_H],
+                count: [0; OVERSCAN_H],
             },
             main: Pixels::EMPTY,
             sub: Pixels::EMPTY,
@@ -366,6 +371,26 @@ fn spread(c: u16) -> u32 {
 }
 const LANES: u32 = 1 | 1 << 10 | 1 << 20;
 
+/// Colour math on two [`spread`] colours; `halve` is all ones to halve the
+/// result, else 0.
+#[inline(always)]
+fn mix(c: u32, other: u32, subtract: bool, halve: u32) -> u32 {
+    // `x * 31` for lanes of 0 or 1, without a multiplication.
+    let fill = |x: u32| (x << 5) - x;
+    if subtract {
+        // Borrow from a guard bit above each channel; a channel that used it
+        // went negative and becomes 0.
+        let diff = (c | LANES << 5) - other;
+        let mixed = diff & fill((diff >> 5) & LANES);
+        (((mixed >> 1) & (LANES * 15)) & halve) | (mixed & !halve)
+    } else {
+        // The halved sum always fits; only the whole one is clipped.
+        let sum = c + other;
+        let mixed = (sum | fill((sum >> 5) & LANES)) & (LANES * 31);
+        (((sum >> 1) & (LANES * 31)) & halve) | (mixed & !halve)
+    }
+}
+
 /// A direct-colour pixel, BBGGGRRR, as a [`spread`] colour. The tile's
 /// palette number `group` gives each channel one more bit.
 fn direct_colour(pixel: u8, group: u8) -> u32 {
@@ -465,6 +490,8 @@ pub struct Ppu {
     /// The current frame is interlaced: 448 rows, of which each frame draws
     /// every other one. Always `wide` too.
     tall: bool,
+    /// Lines above the part of the picture that is kept (overscan only).
+    top: usize,
     /// Mosaic: lines since the current row of blocks began, and lines until
     /// the next one does.
     mosaic_row: u8,
@@ -541,6 +568,7 @@ impl Ppu {
             frame: vec![0; HIRES_W * TALL_H],
             wide: false,
             tall: false,
+            top: 0,
             mosaic_row: 0,
             mosaic_left: 0,
             scratch: None,
@@ -564,7 +592,13 @@ impl Ppu {
             }
         }
         self.tall = tall;
+        self.top = if self.first_blank_line() == 240 { OVERSCAN_TOP } else { 0 };
         self.wide = tall || self.hires();
+    }
+
+    /// The line VBlank starts at: 225, or 240 in overscan mode.
+    pub fn first_blank_line(&self) -> u16 {
+        if self.setini & 4 != 0 { 240 } else { 225 }
     }
 
     /// Start visible line `y`: count the rows of mosaic blocks.
@@ -586,6 +620,7 @@ impl Ppu {
     /// Where line `y` is in the frame. An interlaced frame has its lines
     /// between those of the one before.
     fn frame_row(&self, y: usize) -> usize {
+        let y = y - self.top;
         let row = if self.tall { y * 2 + usize::from(self.field) } else { y };
         row * HIRES_W
     }
@@ -1002,7 +1037,7 @@ impl Ppu {
     // Rendering
     // ------------------------------------------------------------------
 
-    /// Render one visible scanline `y` (0..223) into the frame.
+    /// Render one visible scanline `y` (0..223, or 238 in overscan mode) into the frame.
     pub fn render_line(&mut self, y: usize) {
         self.begin_line(y);
         let w = self.display_width();
@@ -1016,9 +1051,12 @@ impl Ppu {
     pub fn render_columns(&mut self, y: usize, from: usize, to: usize) {
         let true_hires = self.true_hires();
         let pseudo = self.pseudo_hires();
+        if !(self.top..self.top + SCREEN_H).contains(&y) {
+            return;
+        }
         let base = self.frame_row(y);
         if from == 0 && self.hires() != self.wide {
-            self.widen(y);
+            self.widen(y - self.top);
         }
 
         // Map output pixels to layer columns.
@@ -1101,17 +1139,22 @@ impl Ppu {
         let is_direct = |depth: u8| depths.math_bit[(depth >> 3) as usize] == 1;
         // Colour 0, where every layer is transparent, is the backdrop.
         let pixel = |c: u8| s.pal[c as usize];
+        let math = self.cgadsub & 0x3F != 0 || self.cgws >> 6 != 0;
+        if math && (true_hires || pseudo) {
+            self.hires_math(row, from, to, s, &depths);
+            return;
+        }
 
         if true_hires {
             // 512-wide: even output dots come from the sub screen, odd dots
-            // from the main screen (no add/subtract in modes 5/6).
+            // from the main screen.
             let out = &mut self.frame[row + from..row + to];
             for (i, (out, (&m, &sc))) in out.iter_mut().zip(main.iter().zip(sub)).enumerate() {
                 *out = pixel(if (from + i) & 1 == 0 { sc } else { m });
             }
             return;
         }
-        if direct && (pseudo || (self.cgadsub & 0x3F == 0 && self.cgws >> 6 == 0)) {
+        if direct && (pseudo || !math) {
             // The two cases below, for pixels that may not be in the palette.
             let lut = self.brightness_lut();
             let pixel = |screen: &Pixels, x: usize| {
@@ -1130,8 +1173,7 @@ impl Ppu {
         }
         if pseudo {
             // Pseudo-hires: the 256-wide layers are split across the even
-            // (sub) and odd (main) output dots. Hi-res never uses the fixed
-            // colour (nocash "Hires Notes").
+            // (sub) and odd (main) output dots.
             let out = &mut self.frame[row + from * 2..row + to * 2];
             for (out, (&m, &sc)) in out.as_chunks_mut::<2>().0.iter_mut().zip(main.iter().zip(sub)) {
                 *out = [pixel(sc), pixel(m)];
@@ -1140,7 +1182,7 @@ impl Ppu {
         }
         // The common case: no colour math and no forced black is one palette
         // lookup per pixel.
-        if self.cgadsub & 0x3F == 0 && self.cgws >> 6 == 0 {
+        if !math {
             let out = &mut self.frame[row + from..row + to];
             for (out, &c) in out.iter_mut().zip(main) {
                 *out = s.pal[c as usize];
@@ -1149,17 +1191,7 @@ impl Ppu {
         }
 
         // --- colour math ---
-        // Where math is allowed (CGWSEL bits 5-4) and where the main screen
-        // is forced black (bits 7-6), for a pixel [outside, inside] the math
-        // window.
-        const REGION: [[bool; 2]; 4] = [[true, true], [false, true], [true, false], [false, false]];
-        let math_in = REGION[((self.cgws >> 4) & 3) as usize];
-        let shown_in = REGION[(self.cgws >> 6) as usize];
-        let window = if math_in[0] != math_in[1] || shown_in[0] != shown_in[1] {
-            self.math_window()
-        } else {
-            [0; HIRES_W]
-        };
+        let (math_in, shown_in, window) = self.math_regions();
         // CGADSUB's layer enables, by the depth of the pixel on top. Sprites
         // take part with palettes 4-7 only.
         let mask = |on: bool| if on { u32::MAX } else { 0 };
@@ -1215,24 +1247,86 @@ impl Ppu {
         }
         for i in 0..SCREEN_W {
             let (c, other) = (top[i], other[i]);
-            // `x * 31` for lanes of 0 or 1, without a multiplication.
-            let fill = |x: u32| (x << 5) - x;
-            let mixed = if subtract {
-                // Borrow from a guard bit above each channel; a channel that
-                // used it went negative and becomes 0.
-                let diff = (c | LANES << 5) - other;
-                diff & fill((diff >> 5) & LANES)
-            } else {
-                let sum = c + other;
-                (sum | fill((sum >> 5) & LANES)) & (LANES * 31)
-            };
-            let halved = (mixed >> 1) & (LANES * 15);
-            let mixed = (halved & halve[i] & shown[i]) | (mixed & !(halve[i] & shown[i]));
+            let mixed = mix(c, other, subtract, halve[i] & shown[i]);
             top[i] = (mixed & on[i]) | (c & !on[i]);
         }
         let out = &mut self.frame[row + from..row + to];
         for i in 0..n {
             out[i] = output(&lut, top[i]);
+        }
+    }
+
+    /// Where math is allowed (CGWSEL bits 5-4) and where the main screen is not
+    /// forced black (bits 7-6), for a pixel [outside, inside] the math window,
+    /// and that window.
+    fn math_regions(&self) -> ([bool; 2], [bool; 2], [u8; HIRES_W]) {
+        const REGION: [[bool; 2]; 4] = [[true, true], [false, true], [true, false], [false, false]];
+        let math_in = REGION[((self.cgws >> 4) & 3) as usize];
+        let shown_in = REGION[(self.cgws >> 6) as usize];
+        let window = if math_in[0] != math_in[1] || shown_in[0] != shown_in[1] {
+            self.math_window()
+        } else {
+            [0; HIRES_W]
+        };
+        (math_in, shown_in, window)
+    }
+
+    /// Colour math in hi-res, where each full pixel is a sub screen dot and
+    /// then a main screen dot. The main dot mixes as in the other modes. The
+    /// sub dot mixes too, but with the main pixel to its left and by that
+    /// one's rules (ares `DAC::below`).
+    fn hires_math(&mut self, row: usize, from: usize, to: usize, s: &Scratch, depths: &Depths) {
+        // Dots per layer pixel, and the distance from a sub to its main dot.
+        let (dots, main_dot) = if self.true_hires() { (2, 1) } else { (1, 0) };
+        let direct = self.direct_colour(self.bgmode & 7);
+        let colour = |screen: &Pixels, x: usize| {
+            let (c, d) = (screen.color[x + PAD], screen.depth[x + PAD]);
+            if direct && depths.math_bit[(d >> 3) as usize] == 1 {
+                direct_colour(c, d & 7)
+            } else {
+                s.pal_math[c as usize]
+            }
+        };
+        let (math_in, shown_in, window) = self.math_regions();
+        let with_sub = self.cgws & 2 != 0;
+        let half = self.cgadsub & 0x40 != 0;
+        let subtract = self.cgadsub & 0x80 != 0;
+        let fixed = spread(self.fixed_color);
+        let lut = self.brightness_lut();
+
+        /// What a main pixel decides for itself and the sub dot after it.
+        struct Rules { main: u32, shown: u32, on: bool, with_other: bool, halve: u32 }
+        let rules = |x: usize| {
+            let at = x * dots + main_dot;
+            let inside = usize::from(window[x * dots] & 1);
+            let bit = depths.math_bit[(s.main.depth[at + PAD] >> 3) as usize];
+            // Sprites take part with palettes 4-7 only.
+            let takes_part = bit != 0x10 || s.main.color[at + PAD] & 0x40 != 0;
+            let transparent = s.sub.depth[x * dots + PAD] == 0;
+            Rules {
+                main: colour(&s.main, at),
+                shown: if shown_in[inside] { u32::MAX } else { 0 },
+                on: self.cgadsub & bit != 0 && takes_part && math_in[inside],
+                with_other: with_sub && !transparent,
+                halve: if half && shown_in[inside] && !(with_sub && transparent) { u32::MAX } else { 0 },
+            }
+        };
+        let blend = |r: &Rules, c: u32, other: u32| {
+            let c = c & r.shown;
+            if r.on { mix(c, if r.with_other { other } else { fixed }, subtract, r.halve) } else { c }
+        };
+        // Nothing is to the left of the first dot: it shows as it is.
+        let (first, last) = (from / dots, to / dots);
+        let mut left = match first.checked_sub(1) {
+            Some(x) => rules(x),
+            None => Rules { main: 0, shown: u32::MAX, on: false, with_other: false, halve: 0 },
+        };
+        for x in first..last {
+            let sub = colour(&s.sub, x * dots);
+            let here = rules(x);
+            self.frame[row + x * 2] = output(&lut, blend(&left, sub, left.main));
+            self.frame[row + x * 2 + 1] = output(&lut, blend(&here, here.main, sub));
+            left = here;
         }
     }
 
@@ -1833,7 +1927,9 @@ mod tests {
     // depth-buffer rewrite gives the same value with that fix applied.
     // Bumped for the hardware fixes found with real games (plane order,
     // windows, priorities, tile sizes and more), each of which has a test.
-    const RANDOM_STATE_HASH: u64 = 0x050bd54659f078ad;
+    // Bumped for colour math in hi-res: only cases in modes 5/6 or pseudo
+    // hi-res changed.
+    const RANDOM_STATE_HASH: u64 = 0x449782e594c6b267;
 
     #[test]
     fn colour_math_keeps_full_5bit_precision() {
@@ -2371,6 +2467,104 @@ mod tests {
         p.cgram[5] = 31 << 10;
         p.render_line(0);
         assert_eq!(p.frame[7], rgb(0, 0, 31));
+    }
+
+    /// Every pair of channel values, in all four kinds of colour math.
+    #[test]
+    fn colour_math_halves_the_whole_sum() {
+        for (a, b) in (0..32).flat_map(|a| (0..32).map(move |b| (a, b))) {
+            // The neighbours must not leak into the middle channel.
+            let c = |v: u32, other: u32| other | v << 10 | other << 20;
+            let green = |c: u32| c >> 10 & 1023;
+            let mixed = |subtract, halve| green(mix(c(a, 31), c(b, 31), subtract, halve));
+            assert_eq!(mixed(false, 0), (a + b).min(31), "{a} + {b}");
+            assert_eq!(mixed(false, u32::MAX), (a + b) / 2, "({a} + {b}) / 2");
+            assert_eq!(mixed(true, 0), a.saturating_sub(b), "{a} - {b}");
+            assert_eq!(mixed(true, u32::MAX), a.saturating_sub(b) / 2, "({a} - {b}) / 2");
+        }
+    }
+
+    /// Hi-res colour math against a dot by dot model of it: the plain picture
+    /// gives the colours, and each sub dot goes by the main pixel before it.
+    #[test]
+    fn hires_dots_take_part_in_colour_math() {
+        type Rgb = [i32; 3];
+        let unpack = |px: u32| -> Rgb { [16, 8, 0].map(|s| ((px >> s & 255) as i32 * 31 + 254) / 255) };
+        let pack = |c: Rgb| c.iter().fold(0, |px, &v| px << 8 | (v * 255 / 31) as u32);
+        for (n, (mode, setini)) in [(5, 0), (6, 0), (1, 8), (3, 8), (7, 8)].into_iter().cycle().take(60).enumerate() {
+            let mut p = noise(mode, n as u32 + 1);
+            p.setini = setini;
+            (p.tm, p.ts) = ([0x0F, 1, 0][n % 3], [2, 0x0F][n / 5 % 2]);
+            let backdrop = 0x7C1F; // no other colour looks like it
+            p.cgram.iter_mut().for_each(|c| *c &= 0x3DEF);
+            p.cgram[0] = backdrop;
+            let direct = (n / 7 % 2) as u8;
+            p.cgws = direct;
+            p.begin_frame();
+            p.render_line(50);
+            let plain = p.frame[50 * HIRES_W..51 * HIRES_W].to_vec();
+            p.cgws = direct | (n as u8).wrapping_mul(0x36) & 0xF2;
+            // All layers take part, but the backdrop only sometimes.
+            p.cgadsub = 0x1F | (n as u8 & 7) << 5;
+            p.fixed_color = 0x2A4C;
+            (p.wobjsel, p.wh) = (0x20, [40, 180, 0, 0]);
+            for (from, to) in [(0, 6), (6, 200), (200, HIRES_W)] {
+                p.render_columns(50, from, to);
+            }
+            let is_backdrop = |c: Rgb| c == [31, 0, 31];
+            let mut left: Option<(Rgb, bool, bool, bool)> = None;
+            for x in 0..SCREEN_W {
+                let (sub, main) = (unpack(plain[x * 2]), unpack(plain[x * 2 + 1]));
+                let inside = (40..=180).contains(&x);
+                let region = |v: u8| [true, inside, !inside, false][v as usize & 3];
+                let shown = region(p.cgws >> 6);
+                let on = region(p.cgws >> 4) && (p.cgadsub & 0x20 != 0 || !is_backdrop(main));
+                let here = (main, shown, on, is_backdrop(sub));
+                let blend = |c: Rgb, other: Rgb, (_, shown, on, clear): (Rgb, bool, bool, bool)| {
+                    let c = if shown { c } else { [0; 3] };
+                    if !on {
+                        return c;
+                    }
+                    let with_sub = p.cgws & 2 != 0;
+                    let other = if with_sub && !clear { other } else { [12, 18, 10] };
+                    let halve = p.cgadsub & 0x40 != 0 && shown && !(with_sub && clear);
+                    std::array::from_fn(|i| {
+                        let v = if p.cgadsub & 0x80 != 0 { (c[i] - other[i]).max(0) } else { c[i] + other[i] };
+                        if halve { v.min(if p.cgadsub & 0x80 != 0 { 31 } else { 62 }) / 2 } else { v.min(31) }
+                    })
+                };
+                let even = left.map_or(sub, |l| blend(sub, l.0, l));
+                let got = &p.frame[50 * HIRES_W + x * 2..][..2];
+                assert_eq!(got, [pack(even), pack(blend(main, sub, here))], "case {n}, mode {mode}, pixel {x}");
+                left = Some(here);
+            }
+        }
+    }
+
+    /// Overscan draws 239 lines. The 224 in the middle are kept.
+    #[test]
+    fn overscan_keeps_the_middle_lines() {
+        let draw = |overscan: bool, vofs: u16, setini: u8| {
+            let mut p = noise(1, 21);
+            p.setini = setini | if overscan { 4 } else { 0 };
+            p.tm |= 0x10;
+            for b in 0..4 {
+                p.bg_vofs[b] = 30 + vofs;
+            }
+            p.oam[..512].as_chunks_mut::<4>().0.fill([0, 0xF0, 0, 0]);
+            p.oam[..4].copy_from_slice(&[9, 217 + 8 - vofs as u8, 3, 0x30]);
+            p.begin_frame();
+            for y in 0..p.first_blank_line() as usize - 1 {
+                if y == 108 - vofs as usize {
+                    p.setini |= 8; // the lines above become wide here
+                }
+                p.render_line(y);
+            }
+            (p.frame_height(), p.frame)
+        };
+        for setini in [0, 1, 8] {
+            assert!(draw(true, 0, setini) == draw(false, 8, setini), "setini {setini}");
+        }
     }
 
     #[test]

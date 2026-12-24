@@ -10,7 +10,7 @@
 - Support for the DSP-1 cartridge chip, which games such as Super Mario Kart and
   Pilotwings use.
 - The mosaic effect (the blocky fades in Super Mario World and many others),
-  direct colour, and interlaced 448-line pictures.
+  direct colour, interlaced 448-line pictures, and colour blending in hi-res.
 - An Android app (Android 8.0 or newer): touch controls with A, B, X, Y, L and
   R, gamepads, save states, fast-forward, filters, and it carries on where you
   left off.
@@ -67,6 +67,10 @@
 
 ### Fixed
 
+- Bright see-through effects are no longer too dark: white blended half and
+  half with white came out grey.
+- Games that draw 239 lines are placed as on a TV, and get their VBlank at the
+  right line. You see the middle 224 lines.
 - Super Mario All-Stars takes your buttons. It asks port 1 if a controller is
   there, got "no", and listened to port 2.
 - The story text of Yoshi's Island shows. HDMA channels switched on in the

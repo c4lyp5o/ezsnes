@@ -15,7 +15,7 @@ use crate::apu::Apu;
 use crate::dsp1::Dsp1;
 use crate::sa1::Sa1;
 use crate::superfx::SuperFx;
-use crate::ppu::{Ppu, SCREEN_H, SCREEN_W};
+use crate::ppu::{Ppu, SCREEN_W};
 
 pub const CPU_HZ: f64 = 3_579_545.0;
 /// Dots per scanline (340 + 1 for the short/long line), and lines per frame.
@@ -892,20 +892,22 @@ impl Machine {
 
     fn advance_scanline(&mut self, cpu: &mut Cpu) {
         let line = self.scanline;
-        // Visible lines 1..224 in V counter coordinates: scanline index 0 is
-        // V=0 (post-vblank / pre-render), line 1 is V=1.
+        // Visible lines 1..224 (239 in overscan mode) in V counter
+        // coordinates: scanline index 0 is V=0 (post-vblank / pre-render),
+        // line 1 is V=1.
         let v = line as u16;
         self.ppu.vcounter = v;
-        self.in_vblank = (225..=261).contains(&v);
+        let vblank = self.ppu.first_blank_line();
+        self.in_vblank = (vblank..=261).contains(&v);
         // The automatic joypad read keeps the ports busy for three lines.
         // Games wait for it to start as well as to end.
-        self.joypad_read = self.auto_joy && (225..228).contains(&v);
-        if v == 225 && self.auto_joy && !self.joy_strobe {
+        self.joypad_read = self.auto_joy && (vblank..vblank + 3).contains(&v);
+        if v == vblank && self.auto_joy && !self.joy_strobe {
             // It takes all 16 bits from the ports. Games read one more to see
             // if there is a controller: then it is 1.
             self.joy_index = [16; 2];
         }
-        if v >= 1 && v <= SCREEN_H as u16 {
+        if v >= 1 && v < vblank {
             self.hdma_line();
             self.ppu.begin_line(v as usize - 1);
             // Start the line; columns are rendered as the clock advances so
@@ -916,7 +918,7 @@ impl Machine {
             self.render_line = -1;
             self.line_x = SCREEN_W;
         }
-        if v == 225 {
+        if v == vblank {
             self.ppu.begin_vblank();
             // Start of VBlank: set the flag and fire NMI if enabled.
             self.nmi_flag = true;
@@ -1926,6 +1928,24 @@ mod tests {
         ]);
         assert_eq!(m.ppu.oam[..512], m.wram[..512]);
         assert_eq!(m.ppu.oam[512..], m.wram[0x3E0..0x400], "the last mirror wins");
+    }
+
+    /// SETINI bit 2 moves VBlank, its NMI and the joypad read to line 240.
+    #[test]
+    fn overscan_starts_vblank_later() {
+        for (setini, start) in [(0, 225), (4, 240)] {
+            let mut m = test_machine(vec![0u8; 0x8000]);
+            write_all(&mut m, &[(0x2133, setini), (0x4200, 1)]);
+            let mut cpu = Cpu::default();
+            for v in 0..LINES_PER_FRAME {
+                m.scanline = v;
+                m.advance_scanline(&mut cpu);
+                assert_eq!(m.in_vblank, v >= start, "line {v}");
+                assert_eq!(m.nmi_flag, v >= start, "line {v}");
+                assert_eq!(m.joypad_read, (start..start + 3).contains(&v), "line {v}");
+                assert_eq!(m.render_line, if (1..start).contains(&v) { v as i32 - 1 } else { -1 });
+            }
+        }
     }
 
     /// The machine counts the lines of mosaic blocks: of a pattern of lit and

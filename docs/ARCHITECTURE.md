@@ -121,6 +121,14 @@ screen (even) and main screen (odd). Sprites and window X stay in full pixels
 and span two output dots. Pseudo-hires (SETINI bit 3) wraps the same
 interleave around 256-wide layers.
 
+Colour math in hi-res (`hires_math`) goes full pixel by full pixel. The main
+dot mixes with the sub dot of its pixel, as in the other modes. The sub dot
+mixes with the main dot to its left, under the rules of that one's pixel.
+
+In overscan mode (SETINI bit 2) the PPU draws 239 lines and VBlank starts at
+line 240 (`first_blank_line`). The frame keeps lines 9 to 232, the part a TV
+shows, so its size does not change.
+
 Mosaic is a pass over the finished layer line: the first pixel of each block
 fills the block. The line itself is fetched from the first line of its row of
 blocks (`mosaic_row`, counted in `begin_line`), so a new block height starts
@@ -173,6 +181,5 @@ of corrupting the run.
 BG modes 0-7, sprites, windows, colour math, general DMA and HDMA, NMI and H/V
 IRQ, and joypad ports are implemented, plus offset-per-tile, Mode 7 EXTBG,
 512-pixel hi-res (modes 5/6, pseudo-hires), mosaic, direct colour, interlace and
-mid-scanline register effects. Not modelled: dot-exact PPU timing, the 239-line
-picture, colour math in modes 5/6 and pseudo-hires, PAL. Unsupported
+mid-scanline register effects. Not modelled: dot-exact PPU timing, PAL. Unsupported
 cartridges fail at load.

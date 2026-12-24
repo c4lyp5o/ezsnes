@@ -224,9 +224,9 @@ The 65816 vectors check registers, memory, and the exact bus-cycle order
 (dummy reads, the two halves of a 16-bit access, M/X width). The SPC700
 vectors check registers, RAM and the exact bus-cycle trace.
 
-Not modelled: dot-exact PPU timing, the 239-line (overscan) picture, colour
-math in hi-res, the extra line of an interlaced field, PAL, and the
-coprocessor chips above. The SA-1 runs without the waits it has when both
+Not modelled: dot-exact PPU timing, the extra line of an interlaced field, PAL,
+and the coprocessor chips above. Of a 239-line (overscan) picture you see the
+middle 224 lines. The SA-1 runs without the waits it has when both
 processors use the same memory, so it is a little faster than the real one.
 
 The DSP-1 is written from its public documentation and from the geometry,
