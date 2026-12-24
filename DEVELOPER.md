@@ -142,13 +142,15 @@ The fixtures are built from the SingleStepTests JSON slices with
 
 | Module | Holds |
 | --- | --- |
-| `cartridge` | `.sfc`/`.smc` parsing, LoROM/HiROM mapping, SRAM, copier-header strip |
+| `cartridge` | `.sfc`/`.smc` parsing, LoROM/HiROM/ExHiROM mapping, SRAM, copier-header strip |
 | `romzip` | Read a `.zip`: stored and deflated entries, CRC-32 checked; a built-in DEFLATE decoder, no crate |
 | `cpu`, `decode` | The 65816 core and its generated decode table |
 | `ppu` | The picture chip: registers, VRAM/CGRAM/OAM, BG modes, sprites, windows, colour math, rendering a line at a time |
 | `sa1` | The SA-1 cartridge chip: a second `cpu` on its own bus, ROM and RAM mapping, DMA, tile conversion, arithmetic, timer |
 | `superfx` | The SuperFX cartridge chip (GSU): its processor, caches and buffers, pixel drawing, registers |
 | `dsp1` | The DSP-1 cartridge chip: arithmetic, rotation and projection commands, its two registers |
+| `cx4` | The CX4 cartridge chip: its processor, program cache, DMA, registers, and the table of numbers built into it |
+| `sdd1` | The S-DD1 cartridge chip: ROM blocks, unpacking graphics during DMA |
 | `spc700` | The S-SMP CPU (bus-agnostic, cycle-exact against SST) |
 | `dsp` | The S-DSP: voices, BRR samples, Gaussian interpolation, envelopes, echo |
 | `apu` | 64K APU RAM, I/O ports, the three timers, the DSP register file, the IPL boot ROM |
@@ -196,18 +198,19 @@ foreign or trailing data.
 
 ## Which games run
 
-Games run when they use a plain LoROM or HiROM cartridge, or one with an SA-1
-chip (chipset byte $32, $34 or $35), a SuperFX ($13 to $1A) or a DSP-1 ($03 to
-$05). The mapping comes from where the internal header is: $7FC0 is LoROM,
-$FFC0 is HiROM. Nothing in the file says which, so `find_header` scores both
-places on the checksum and its complement, the map-mode byte (0x20/0x30 LoROM,
+Games run when they use a plain LoROM, HiROM or ExHiROM cartridge, or one with
+an SA-1 chip (chipset byte $32, $34 or $35), a SuperFX ($13 to $1A), a DSP-1
+($03 to $05), an S-DD1 ($43 or $45) or a CX4 ($F3). The mapping comes from where
+the internal header is: $7FC0 is LoROM, $FFC0 is HiROM, $40FFC0 is ExHiROM (as
+is $FFC0 with map mode 0x25 or 0x35). Nothing in the file says which, so
+`find_header` scores each place on the checksum and its complement, the map-mode byte (0x20/0x30 LoROM,
 0x21/0x31 HiROM), a printable title and the reset vector. LoROM wins a tie.
 
-A cartridge that declares another coprocessor (S-DD1,
-SPC7110, CX4, OBC1, S-RTC, ST010, Super Game Boy, Satellaview) is refused
+A cartridge that declares another coprocessor (SPC7110, OBC1, S-RTC, ST010,
+Super Game Boy, Satellaview) is refused
 when it loads, and the message names the chip where the header byte says so
-(an unrecognised 0xFx code is reported as "custom"). ExHiROM (map mode
-0x25/0x35, or a header at $40FFC0) and 0x2A/0x3A are refused the same way. A 512-byte copier header on an old `.smc` dump is
+(an unrecognised 0xFx code is reported as "custom"). Map modes 0x2A/0x3A, the
+SPC7110's, are refused the same way. A 512-byte copier header on an old `.smc` dump is
 stripped, so a headered and a plain copy of the same game render the same.
 
 The DSP-2, DSP-3 and DSP-4 share the DSP-1's chipset bytes, but are in one
@@ -241,10 +244,18 @@ command (1F) returns zeros.
 The SuperFX port was compared with the ares processor it comes from: 80,000
 random programs left the same registers, caches, clocks and RAM in both.
 
-Nine games have been run, for a few minutes each: Super Mario World, Super
-Mario All-Stars, A Link to the Past, Super Bomberman 5, Super Mario RPG (SA-1),
-Super Mario Kart and Pilotwings (DSP-1), and Star Fox and Yoshi's Island
-(SuperFX).
+The CX4 and S-DD1 were compared with ares in the same way. After random CX4
+programs, DMAs and register writes (52,800 checks) both had the same registers,
+RAM, flags and clock; 400 packed S-DD1 streams came out the same. The CX4's
+built-in numbers are calculated, and equal those of a real chip. While the CX4
+has the ROM the console still reads it here; the real one gets the chip's
+vectors.
+
+17 games have been run, for a few minutes each: Super Mario World, Super
+Mario All-Stars, A Link to the Past, Super Bomberman 5, Ogre Battle, Ultimate
+Mortal Kombat 3, Super Mario RPG (SA-1), Super Mario Kart and Pilotwings
+(DSP-1), Star Fox, Yoshi's Island and Doom (SuperFX), Mega Man X2 and X3 (CX4),
+Star Ocean and Street Fighter Alpha 2 (S-DD1), and Tales of Phantasia (ExHiROM).
 
 The picture has also been compared with the reference pictures of 83 public
 test programs by PeterLemon (krom): 72 differ in under 1% of the pixels. The

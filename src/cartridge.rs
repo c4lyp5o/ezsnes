@@ -1,11 +1,10 @@
-//! SNES cartridge images: header parsing, LoROM/HiROM mapping, battery SRAM.
+//! SNES cartridge images: header parsing, LoROM/HiROM/ExHiROM mapping, battery SRAM.
 //!
 //! Plain cartridges and those with an SA-1 (see [`crate::sa1`]), SuperFX (see
-//! [`crate::superfx`]) or DSP-1 chip (see [`crate::dsp1`]) are implemented.
-//! Games that need another coprocessor chip (S-DD1, SPC7110, ...), ExHiROM, or
-//! a bank-switched mapper are
-//! refused at load time with an explicit message rather than silently running
-//! with the wrong banks.
+//! [`crate::superfx`]), CX4 (see [`crate::cx4`]), S-DD1 (see [`crate::sdd1`])
+//! or DSP-1 chip (see [`crate::dsp1`]) are implemented. Games that need another
+//! coprocessor chip (SPC7110, S-RTC, ...) are refused at load time with an
+//! explicit message rather than silently running with the wrong banks.
 
 use std::path::Path;
 
@@ -13,6 +12,11 @@ use std::path::Path;
 pub enum Mapping {
     LoRom,
     HiRom,
+    /// HiROM over 4 MiB: the first 4 MiB in $80-$FF, the rest in $00-$7D.
+    ExHiRom,
+    /// The S-DD1 chip maps the ROM: LoROM in the system banks, and blocks of
+    /// 1 MiB in $C0-$FF.
+    Sdd1,
     /// The SA-1 chip maps the ROM, in blocks of 1 MiB, and the save RAM.
     Sa1,
     /// SuperFX boards show the ROM both ways: like LoROM in the system banks,
@@ -29,13 +33,15 @@ pub struct Cartridge {
     pub battery: bool,
     /// The cartridge has a DSP-1 chip.
     pub dsp1: bool,
+    /// The cartridge has a CX4 chip.
+    pub cx4: bool,
     /// FNV-1a of the ROM image, used to tie save states to a cartridge.
     pub rom_id: u64,
     /// ROM base (`base + off`) of each half bank (`bank << 1 | off >> 15`),
     /// or [`UNMAPPED`]. Built once at load so `read_rom` needs no range
     /// checks or modulo in the hot path.
     half_base: [i32; 512],
-    /// SA-1 only: the block registers $2220-$2223.
+    /// The block registers of the SA-1 ($2220-$2223) or S-DD1 ($4804-$4807).
     blocks: [u8; 4],
     /// `rom.len()-1` when that is a power of two, so the wrap is a mask
     /// instead of a `%` in the fetch path.
@@ -45,16 +51,32 @@ pub struct Cartridge {
 /// Marker for half a bank with no ROM behind it.
 const UNMAPPED: i32 = i32::MIN;
 
-/// The lookup table for [`Cartridge::rom_offset`]'s rules, before the wrap at
-/// the end of the image.
-fn build_half_bases(mapping: Mapping, blocks: [u8; 4]) -> [i32; 512] {
+/// The lookup table for [`Cartridge::rom_offset`]'s rules, for an image of
+/// `len` bytes.
+fn build_half_bases(mapping: Mapping, blocks: [u8; 4], len: usize) -> [i32; 512] {
     std::array::from_fn(|i| {
         let start = (i & 1) << 15;
         match unwrapped_offset(mapping, blocks, i >> 1, start) {
-            Some(at) => at as i32 - start as i32,
+            Some(at) => mirror(at, len) as i32 - start as i32,
             None => UNMAPPED,
         }
     })
+}
+
+/// Where `at` is in an image of `len` bytes. Past its end a ROM repeats, and
+/// one of an odd size is two chips, of which the smaller repeats in its own
+/// half: 6 MiB are 4 and then 2 and 2 again.
+fn mirror(mut at: usize, len: usize) -> usize {
+    let (mut base, mut size) = (0, len);
+    while at >= size && size > 0 {
+        let chip = 1 << at.ilog2();
+        at -= chip;
+        if size > chip {
+            size -= chip;
+            base += chip;
+        }
+    }
+    base + at
 }
 
 /// Where `bank:off` is in an endless ROM image.
@@ -68,6 +90,9 @@ fn build_half_bases(mapping: Mapping, blocks: [u8; 4]) -> [i32; 512] {
 /// The SA-1 shows four blocks of 1 MiB: whole in $C0-$FF, 16 banks each, and
 /// LoROM-style in $00-$1F, $20-$3F, $80-$9F and $A0-$BF. The latter are the
 /// first four blocks unless bit 7 of the block's register is set.
+///
+/// The S-DD1 shows its four blocks in $C0-$FF too. Bit 7 of the second and the
+/// fourth block's register makes $20-$3F and $A0-$BF repeat the 32 banks below.
 fn unwrapped_offset(mapping: Mapping, blocks: [u8; 4], bank: usize, off: usize) -> Option<usize> {
     let system = bank & 0x40 == 0;
     if (system && off < 0x8000) || matches!(bank, 0x7E | 0x7F) {
@@ -76,6 +101,13 @@ fn unwrapped_offset(mapping: Mapping, blocks: [u8; 4], bank: usize, off: usize) 
     Some(match mapping {
         Mapping::LoRom => (bank & 0x7F) << 15 | (off & 0x7FFF),
         Mapping::HiRom => (bank & 0x3F) << 16 | off,
+        Mapping::ExHiRom => (!bank & 0x80) << 15 | (bank & 0x3F) << 16 | off,
+        Mapping::Sdd1 if system => {
+            let repeat = blocks[if bank & 0x80 == 0 { 1 } else { 3 }] & 0x80 != 0;
+            (bank & if repeat { 0x1F } else { 0x3F }) << 15 | (off & 0x7FFF)
+        }
+        Mapping::Sdd1 if bank < 0xC0 => return None,
+        Mapping::Sdd1 => (blocks[bank >> 4 & 3] as usize & 15) << 20 | (bank & 0x0F) << 16 | off,
         Mapping::SuperFx if system => (bank & 0x3F) << 15 | (off & 0x7FFF),
         Mapping::SuperFx if bank & 0x7F >= 0x60 => return None,
         Mapping::SuperFx => (bank & 0x1F) << 16 | off,
@@ -94,6 +126,8 @@ impl Cartridge {
         match self.mapping {
             Mapping::LoRom => "LoROM",
             Mapping::HiRom => "HiROM",
+            Mapping::ExHiRom => "ExHiROM",
+            Mapping::Sdd1 => "S-DD1",
             Mapping::Sa1 => "SA-1",
             Mapping::SuperFx => "SuperFX",
         }
@@ -134,6 +168,7 @@ impl Cartridge {
         let mapping = match header_byte(rom, 0x16) {
             0x32 | 0x34 | 0x35 => Mapping::Sa1,
             0x13..=0x1A => Mapping::SuperFx,
+            0x43 | 0x45 => Mapping::Sdd1,
             _ => detect_mapping(rom)?,
         };
         let blocks = [0, 1, 2, 3];
@@ -149,8 +184,9 @@ impl Cartridge {
             sram: vec![0; sram_size],
             battery,
             dsp1,
+            cx4: header_byte(rom, 0x16) == 0xF3,
             rom_id,
-            half_base: build_half_bases(mapping, blocks),
+            half_base: build_half_bases(mapping, blocks, rom.len()),
             blocks,
             rom_mask: if rom.len().is_power_of_two() {
                 Some((rom.len() - 1) as u32)
@@ -160,11 +196,16 @@ impl Cartridge {
         })
     }
 
-    /// Show other 1 MiB blocks of the ROM: the SA-1's $2220-$2223.
+    pub fn rom_blocks(&self) -> [u8; 4] {
+        self.blocks
+    }
+
+    /// Show other 1 MiB blocks of the ROM: the SA-1's $2220-$2223 or the
+    /// S-DD1's $4804-$4807.
     pub fn set_rom_blocks(&mut self, blocks: [u8; 4]) {
         if blocks != self.blocks {
             self.blocks = blocks;
-            self.half_base = build_half_bases(self.mapping, blocks);
+            self.half_base = build_half_bases(self.mapping, blocks, self.rom.len());
         }
     }
 
@@ -204,7 +245,7 @@ impl Cartridge {
     /// The offset in `rom` behind `addr`; the image repeats past its end.
     pub fn rom_offset(&self, addr: u32) -> Option<usize> {
         let (bank, off) = ((addr >> 16 & 0xFF) as usize, (addr & 0xFFFF) as usize);
-        unwrapped_offset(self.mapping, self.blocks, bank, off).map(|i| i % self.rom.len().max(1))
+        unwrapped_offset(self.mapping, self.blocks, bank, off).map(|i| mirror(i, self.rom.len()))
     }
 
     /// Whether `addr` is a register or RAM of the SuperFX.
@@ -246,6 +287,14 @@ impl Cartridge {
                 0x60..=0x7D => Some((bank & 1) << 16 | off),
                 _ if bank >= 0xFE => Some((bank & 1) << 16 | off),
                 _ => None,
+            },
+            // SHVC-LJ3M-01, the only board of this kind.
+            Mapping::ExHiRom => ((0x80..0xC0).contains(&bank) && (0x6000..0x8000).contains(&off))
+                .then(|| (bank & 0x3F) * 0x2000 + (off - 0x6000)),
+            Mapping::Sdd1 => match bank {
+                0x70..=0x73 => Some((bank & 3) * 0x8000 + (off & 0x7FFF)),
+                _ => (bank & 0x40 == 0 && (0x6000..0x8000).contains(&off))
+                    .then(|| (bank & 0x3F) * 0x2000 + (off - 0x6000)),
             },
             Mapping::HiRom => {
                 if (0x20..=0x3F).contains(&bank) || (0xA0..=0xBF).contains(&bank) {
@@ -392,8 +441,11 @@ fn detect_mapping(rom: &[u8]) -> Result<Mapping, String> {
     let mode = header_byte(rom, 0x15);
     match at {
         0x7FC0 => Ok(Mapping::LoRom),
-        0xFFC0 if !matches!(mode, 0x25 | 0x35 | 0x2A | 0x3A) => Ok(Mapping::HiRom),
-        _ => Err("ExHiROM images are not supported yet".into()),
+        _ if matches!(mode, 0x2A | 0x3A) => Err("this cartridge's memory layout is not supported".into()),
+        // The first 4 MiB of an ExHiROM image can hold a copy of the header.
+        0xFFC0 if !matches!(mode, 0x25 | 0x35) => Ok(Mapping::HiRom),
+        _ if rom.len() > 0x40_0000 => Ok(Mapping::ExHiRom),
+        _ => Err("ExHiROM image is cut short: it must be over 4 MiB".into()),
     }
 }
 
@@ -419,14 +471,12 @@ fn dsp_name(rom: &[u8]) -> Option<&'static str> {
 fn coprocessor_name(chipset: u8) -> Option<&'static str> {
     match chipset {
         0x25 => Some("OBC1"),
-        0x43 | 0x45 => Some("S-DD1"),
         0x55 => Some("S-RTC"),
         0xE3 => Some("Super Game Boy"),
         0xE5 => Some("Satellaview"),
-        0xF3 => Some("CX4"),
         0xF5 | 0xF9 => Some("SPC7110"),
         0xF6 => Some("ST010/ST011"),
-        0xF0..=0xFF => Some("custom"),
+        0xF0..=0xF2 | 0xF4..=0xFF => Some("custom"),
         _ => None,
     }
 }
@@ -574,7 +624,7 @@ mod tests {
         let mut cart = Cartridge::from_image(&image).unwrap();
         cart.battery = true;
         cart.write_sram(0x700000, 0x42);
-        let path = std::env::temp_dir().join("ezsnes-test-battery.sav");
+        let path = std::env::temp_dir().join(format!("ezsnes-battery-{}.sav", std::process::id()));
         cart.save_battery(&path).unwrap();
         let mut cart2 = Cartridge::from_image(&image).unwrap();
         cart2.load_battery(&path).unwrap();
@@ -586,9 +636,9 @@ mod tests {
     fn coprocessor_cart_is_refused() {
         let mut image = rom(0x20000, 0x20);
         let h = 0x7FC0;
-        image[h + 0x16] = 0x45; // S-DD1 + RAM + battery
+        image[h + 0x16] = 0x55; // S-RTC + RAM + battery
         let err = Cartridge::from_image(&image).unwrap_err();
-        assert!(err.contains("S-DD1"), "message names the chip: {err}");
+        assert!(err.contains("S-RTC"), "message names the chip: {err}");
         image[h + 0x16] = 0xF5; // SPC7110
         let err = Cartridge::from_image(&image).unwrap_err();
         assert!(err.contains("SPC7110"), "message names the chip: {err}");
@@ -720,12 +770,59 @@ mod tests {
         }
     }
 
+    /// 6 MiB: the first 4 in $80-$FF, the last 2 in $00-$7D, twice over.
     #[test]
-    fn exhirom_is_refused() {
-        for image in [retail(0x100000, 0xFFC0, 0x35), retail(0x600000, 0x40_FFC0, 0x25)] {
-            let err = Cartridge::from_sfc(&image).unwrap_err();
-            assert!(err.contains("ExHiROM"), "{err}");
+    fn exhirom_boards() {
+        let mut image = retail(0x60_0000, 0x40_FFC0, 0x35);
+        for copy in [false, true] {
+            if copy {
+                // Tales of Phantasia has its header in the first half too.
+                image.copy_within(0x40_FFC0..0x41_0000, 0xFFC0);
+                image[0x9000] = 0x78;
+            }
+            let mut cart = Cartridge::from_sfc(&image).unwrap();
+            assert_eq!((cart.mapping, cart.mapping_name()), (Mapping::ExHiRom, "ExHiROM"));
+            let cases = [
+                (0x00_8000, 0x81), (0x1F_8000, 0xBF), (0x20_8000, 0x81), (0x40_0000, 0x80), (0x5F_8000, 0xBF),
+                (0x61_0000, 0x82), (0x80_8000, 0x01), (0xBF_8000, 0x7F), (0xC0_0000, 0x00), (0xFF_0000, 0x7E),
+            ];
+            for (addr, block) in cases {
+                assert_eq!(cart.read_rom(addr), block, "{addr:06X}");
+                assert_eq!(cart.rom_offset(addr).map(|i| cart.rom[i]), Some(block), "{addr:06X}");
+            }
+            cart.write_sram(0x80_6123, 0x5A);
+            assert_eq!([0x80_6123, 0xBF_6123, 0x00_6123].map(|a| cart.read_sram(a)), [0x5A, 0x5A, 0]);
         }
+        let err = Cartridge::from_sfc(&retail(0x10_0000, 0xFFC0, 0x35)).unwrap_err();
+        assert!(err.contains("ExHiROM"), "{err}");
+        assert!(Cartridge::from_sfc(&retail(0x60_0000, 0x40_FFC0, 0x3A)).is_err(), "the SPC7110's layout");
+    }
+
+    /// An odd size is two chips, and the smaller repeats in its own half.
+    #[test]
+    fn roms_of_odd_sizes_repeat_like_two_chips() {
+        let at = |mib: usize| mirror(mib << 20, 3 << 20) >> 20;
+        assert_eq!([0, 2, 3, 4, 6, 7].map(at), [0, 2, 2, 0, 2, 2]);
+        assert_eq!([5, 6, 7, 8, 13].map(|mib| mirror(mib << 20, 5 << 20) >> 20), [4, 4, 4, 0, 4]);
+        let cart = Cartridge::from_image(&retail(0x18_0000, 0x7FC0, 0x20)).unwrap();
+        assert_eq!([0x2F_8000, 0x30_8000, 0x40_8000].map(|a| cart.read_rom(a)), [0x2F, 0x20, 0]);
+    }
+
+    /// The S-DD1's blocks, its two repeat bits and its save RAM.
+    #[test]
+    fn sdd1_boards() {
+        let mut image = retail(0x60_0000, 0x7FC0, 0x32);
+        image[0x7FC0 + 0x16] = 0x45;
+        let mut cart = Cartridge::from_sfc(&image).unwrap();
+        assert_eq!((cart.mapping, cart.battery), (Mapping::Sdd1, true));
+        let read = |cart: &Cartridge, at: &[u32]| at.iter().map(|&a| cart.read_rom(a)).collect::<Vec<_>>();
+        let at = [0x00_8000, 0x21_8000, 0x81_8000, 0xA1_8000, 0xC0_0000, 0xD0_8000, 0xE1_0000, 0xF0_0000];
+        assert_eq!(read(&cart, &at), [0, 0x21, 1, 0x21, 0, 0x21, 0x42, 0x60]);
+        cart.set_rom_blocks([5, 0x81, 4, 0x80]);
+        assert_eq!(read(&cart, &at), [0, 1, 1, 1, 0xA0, 0x21, 0x82, 0]);
+        assert_eq!(cart.read_rom(0x40_8000), 0);
+        cart.write_sram(0x70_0123, 0x5A);
+        assert_eq!([0x70_8123, 0x73_0123, 0x00_6123, 0xBF_6123].map(|a| cart.read_sram(a)), [0x5A; 4]);
     }
 
     /// Every bank of a 4 MiB LoROM and HiROM cartridge, by 32 KiB block.

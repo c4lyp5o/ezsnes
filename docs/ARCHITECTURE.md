@@ -8,10 +8,10 @@ is the only place that connects the blocks:
 - `romzip`: reads a ROM file that is a `.zip` (stored or deflated, CRC-32
   checked) and returns the first `.sfc`/`.smc` entry; [`inflate`] is a small
   RFC 1951 decoder so no crate is needed. A plain image passes through.
-- `cartridge`: `.sfc`/`.smc` parsing, LoROM/HiROM mapping, SRAM. A 512-byte
+- `cartridge`: `.sfc`/`.smc` parsing, LoROM/HiROM/ExHiROM mapping, SRAM. A 512-byte
   copier header is stripped. A coprocessor chip other than the SA-1,
-  SuperFX and DSP-1 (DSP-2 to DSP-4, S-DD1, SPC7110, CX4, OBC1, S-RTC) and ExHiROM fail at load with a message naming
-  the chip, instead of running the wrong banks.
+  SuperFX, DSP-1, CX4 and S-DD1 (DSP-2 to DSP-4, SPC7110, OBC1, S-RTC) fails at
+  load with a message naming the chip, instead of running the wrong banks.
 - `cpu`: 65816 execution through a small `Bus` trait; each bus access costs one
   cycle. Native and emulation modes, NMI/IRQ/ABORT/BRK/reset vectors.
 - `ppu`: the $2100-$213F registers, VRAM/CGRAM/OAM, and a software renderer
@@ -34,6 +34,11 @@ is the only place that connects the blocks:
 - `dsp1`: the DSP-1 cartridge chip, as its documented commands and not its
   program. It answers at once, so it needs no clock; `machine` offers it the
   same bus accesses.
+- `cx4`: the CX4 cartridge chip. `machine` runs it in the same batches as the
+  SuperFX. A cache load or DMA happens at once and leaves the chip busy for the
+  time it takes.
+- `sdd1`: the S-DD1 cartridge chip: the ROM blocks, and the unpacker that
+  general DMA reads from in place of the ROM. It needs no clock.
 - `spc700`: the S-SMP CPU, bus-agnostic through `SpcBus`.
 - `dsp`: the S-DSP voices, BRR decoding, envelopes, Gaussian and echo.
 - `apu`: the SPC700's 64K bus, ports $F0-$FF, timers, DSP registers and the
@@ -162,6 +167,12 @@ cycles pile up and runs them (`sync_apu`) when the CPU touches $2140-$2143 and
 at the end of the frame. Anything new that reads APU state mid-frame must call
 it first.
 
+An instruction is atomic, with two exceptions that games depend on. A read of
+$4210 that ends after VBlank has begun sees its flag. And the two CPUs meet at
+the sound ports at the exact cycle: the APU runs up to the cycle of the 65816's
+access, and an SPC700 instruction that would touch a port after that is undone
+and run again later (`Apu::run_cycles`).
+
 The S-DSP (`src/dsp.rs`) is a port of the ares DSP: the 32-tick-per-sample
 schedule, 12-sample voice buffer, BRR IIR filters, Gaussian interpolation,
 ADSR/GAIN envelope counters, noise LFSR, and the echo/FIR loop. One sample is
@@ -170,8 +181,8 @@ produced per 32 SPC700 cycles (32,040 Hz) and queued for `--wav`.
 ## Save states
 
 `Machine::save` writes a versioned blob (`EZSNESST4` magic; versions 1 to 3 still load, the ROM's 64-bit
-id, then CPU, PPU, APU, WRAM, DMA/control state and SRAM; the DSP-1, SuperFX
-or SA-1 comes last, in its games only). `Machine::load`
+id, then CPU, PPU, APU, WRAM, DMA/control state and SRAM; the DSP-1, SuperFX,
+CX4, S-DD1 or SA-1 comes last, in its games only). `Machine::load`
 checks the magic, the ROM id, every length and rejects trailing bytes, so a
 state from a different ROM or a truncated file fails with a message instead
 of corrupting the run.

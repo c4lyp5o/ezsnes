@@ -54,6 +54,10 @@ pub struct Apu {
     /// them by whole instructions. Negative means the last instruction
     /// overran its budget and the next call pays the difference back.
     pub spc_pending: i64,
+    /// The bus cycle the budget reaches, and whether the instruction being
+    /// run touched a port after that. Only used within `run_cycles`.
+    limit: u64,
+    late: bool,
 }
 
 impl Default for Apu {
@@ -81,6 +85,8 @@ impl Apu {
             cycles: 0,
             dsp_accum: 0,
             spc_pending: 0,
+            limit: u64::MAX,
+            late: false,
         };
         apu.reset();
         apu
@@ -119,6 +125,11 @@ impl Apu {
     ///
     /// Splitting a budget over several calls gives the same result as one
     /// call, so the machine can let cycles pile up and run them in one go.
+    ///
+    /// The main CPU sees the ports change at the right cycle, and the SPC700
+    /// too: an instruction that would touch one after the budget ends is
+    /// undone, and runs when there is enough. Sound drivers that take data
+    /// without a handshake per byte (Tales of Phantasia) depend on it.
     pub fn run_cycles(&mut self, spc_cycles: u64) {
         // The budget is carried as a signed balance so whole-instruction
         // overshoot is repaid on the next call instead of lost (as in the
@@ -131,7 +142,20 @@ impl Apu {
         // Take the CPU out so the memory/bus half can be lent to it.
         let mut spc = std::mem::take(&mut self.spc);
         while self.spc_pending > 0 {
+            // No instruction takes longer than 12 cycles, so most need no
+            // way back.
+            let before = (self.spc_pending < 12).then(|| (spc.clone(), self.bus_cycles, self.timer_out));
+            if before.is_some() {
+                self.limit = self.bus_cycles + self.spc_pending as u64;
+            }
             let used = spc.step(self) as u64;
+            if let Some(before) = before {
+                self.limit = u64::MAX;
+                if std::mem::take(&mut self.late) {
+                    (spc, self.bus_cycles, self.timer_out) = before;
+                    break;
+                }
+            }
             let n = used.max(1);
             self.spc_pending -= n as i64;
             self.cycles += n;
@@ -201,7 +225,10 @@ impl SpcBus for Apu {
         match addr {
             0x00F2 => self.dsp_addr,
             0x00F3 => self.dsp_read(self.dsp_addr),
-            0x00F4..=0x00F7 => self.cpu_to_apu[(addr - 0x00F4) as usize],
+            0x00F4..=0x00F7 => {
+                self.late |= self.bus_cycles > self.limit;
+                self.cpu_to_apu[(addr - 0x00F4) as usize]
+            }
             0x00F8 | 0x00F9 => self.aux[(addr - 0x00F8) as usize],
             0x00FD..=0x00FF => {
                 let i = (addr - 0x00FD) as usize;
@@ -226,6 +253,8 @@ impl SpcBus for Apu {
         }
         match addr {
             0x00F0 => {}
+            // Both the ports and CONTROL, which can clear them.
+            0x00F1 | 0x00F4..=0x00F7 if self.bus_cycles > self.limit => self.late = true,
             0x00F1 => {
                 // CONTROL: bit 4 clears the CPU->APU ports 0 and 1, bit 5
                 // ports 2 and 3; bits 0-2 enable
@@ -385,5 +414,30 @@ mod tests {
         assert_eq!(apu.cpu_to_apu, [0, 0, 3, 4]);
         apu.write(0xF1, 0x21);
         assert_eq!(apu.cpu_to_apu, [0; 4]);
+    }
+
+    /// The other side sees a port change at the cycle of the write, and the
+    /// SPC700 what the port holds at the cycle of its read.
+    #[test]
+    fn port_accesses_happen_at_their_own_cycle() {
+        let mut apu = Apu::new();
+        apu.ram[0x200..0x209].copy_from_slice(&[0x8F, 0x5A, 0xF4, 0xE4, 0xF5, 0xFA, 0xFD, 0xF6, 0x00]);
+        apu.spc.pc = 0x200;
+        apu.timer_out[0] = 3;
+        // MOV $F4, #$5A: written in its fifth cycle.
+        apu.run_cycles(4);
+        assert_eq!((apu.apu_to_cpu[0], apu.spc.pc), (0, 0x200));
+        apu.run_cycles(1);
+        assert_eq!((apu.apu_to_cpu[0], apu.spc.pc), (0x5A, 0x203));
+        // MOV A, $F5: read in its third.
+        apu.run_cycles(2);
+        apu.cpu_to_apu[1] = 7;
+        apu.run_cycles(1);
+        assert_eq!(apu.spc.a, 7);
+        // MOV $F6, $FD: reading the timer clears it, but only once it counts.
+        apu.run_cycles(3);
+        assert_eq!((apu.timer_out[0], apu.apu_to_cpu[2]), (3, 0));
+        apu.run_cycles(2);
+        assert_eq!((apu.timer_out[0], apu.apu_to_cpu[2]), (0, 3));
     }
 }

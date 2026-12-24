@@ -9,10 +9,10 @@ ezsnes does not come with any.
 
 ## What it does
 
-- **Runs plain SNES cartridges, and those with an SA-1, SuperFX or DSP-1
-  chip**, such as Super Mario RPG, Star Fox, Yoshi's Island
-  and Super Mario Kart. Games with another extra chip on the cartridge do not run
-  yet. See [which games run](DEVELOPER.md#which-games-run).
+- **Runs plain SNES cartridges, and those with an SA-1, SuperFX, DSP-1, CX4 or
+  S-DD1 chip**, such as Super Mario RPG, Star Fox, Super Mario Kart, Mega Man X2
+  and Street Fighter Alpha 2. Games with another extra chip on the cartridge do
+  not run yet. See [which games run](DEVELOPER.md#which-games-run).
 - **Speeds games up.** Fast-forward at 2, 4 or 8 times normal speed, for the
   slow parts.
 - **Keeps your progress.** In-game saves are kept as you play. Save states
@@ -214,8 +214,8 @@ them.
 | --- | --- |
 | *Windows protected your PC* | Click **More info**, then **Run anyway**. ezsnes is not signed by Microsoft. |
 | macOS says ezsnes *cannot be opened* | You downloaded it with a browser. Run `xattr -d com.apple.quarantine ezsnes` in the ezsnes folder, or use the commands in [macOS](#macos). |
-| `cartridge uses a … coprocessor chip, which is not supported` | The game has an extra chip on its cartridge that ezsnes cannot run yet (DSP-2, S-DD1, SPC7110, CX4 and others). See [which games run](DEVELOPER.md#which-games-run). |
-| `ExHiROM images are not supported yet` | A very large HiROM game. ezsnes does not run these yet. |
+| `cartridge uses a … coprocessor chip, which is not supported` | The game has an extra chip on its cartridge that ezsnes cannot run yet (DSP-2, SPC7110, S-RTC and others). See [which games run](DEVELOPER.md#which-games-run). |
+| `ExHiROM image is cut short: it must be over 4 MiB` | Part of the file is missing. Get a clean copy. |
 | `ROM image too small to hold the interrupt vectors` | The file is not a SNES ROM, or it is damaged. Get a clean copy. |
 | `not a SNES ROM` | The file is something else, or it is damaged. Get a clean copy of the game. |
 | `zip: no .sfc or .smc file inside` | The zip has no SNES game. Check what is in it. |

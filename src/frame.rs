@@ -100,8 +100,8 @@ mod tests {
     fn dump_scale_is_clamped_to_1_8() {
         let f = Frame::new(0);
         let dir = std::env::temp_dir();
-        let small = dir.join("ezsnes-test-scale-small.png");
-        let big = dir.join("ezsnes-test-scale-big.png");
+        let small = dir.join(format!("ezsnes-scale-small-{}.png", std::process::id()));
+        let big = dir.join(format!("ezsnes-scale-big-{}.png", std::process::id()));
         f.write_png(&small, 0).unwrap();
         f.write_png(&big, 99).unwrap();
         let dims = |p: &std::path::Path| {

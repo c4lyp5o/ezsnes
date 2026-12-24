@@ -9,6 +9,9 @@
 - Support for the SuperFX cartridge chip, which Star Fox and Yoshi's Island use.
 - Support for the DSP-1 cartridge chip, which games such as Super Mario Kart and
   Pilotwings use.
+- Support for the CX4 cartridge chip, which Mega Man X2 and X3 use, and for the
+  S-DD1, which Star Ocean and Street Fighter Alpha 2 use.
+- Support for very large (ExHiROM) cartridges, such as Tales of Phantasia.
 - The mosaic effect (the blocky fades in Super Mario World and many others),
   direct colour, interlaced 448-line pictures, and colour blending in hi-res.
 - An Android app (Android 8.0 or newer): touch controls with A, B, X, Y, L and

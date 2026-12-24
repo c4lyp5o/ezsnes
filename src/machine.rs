@@ -12,8 +12,10 @@
 use crate::cartridge::{Cartridge, Mapping};
 use crate::cpu::{Bus, Cpu};
 use crate::apu::Apu;
+use crate::cx4::Cx4;
 use crate::dsp1::Dsp1;
 use crate::sa1::Sa1;
+use crate::sdd1::{self, Sdd1};
 use crate::superfx::SuperFx;
 use crate::ppu::{Ppu, SCREEN_W};
 
@@ -44,6 +46,8 @@ pub struct Machine {
     pub htime: u16,
     pub vtime: u16,
     pub nmi_flag: bool,
+    /// The current instruction read `nmi_flag` just before it is set.
+    nmi_flag_read: bool,
     /// TIMEUP. This is the CPU's IRQ line: `sync_interrupts` copies it.
     pub irq_flag: bool,
     /// A register write asked for an NMI; the CPU gets it after the
@@ -98,6 +102,8 @@ pub struct Machine {
     /// a port and at the end of the frame, so this is 0 between frames and
     /// not part of the save state.
     apu_owed: u64,
+    /// CPU cycles of the current instruction the APU has run already.
+    apu_ahead: u32,
     /// Bus accesses that may change state or read something that can change
     /// between scanline events. An idle loop makes none (see `skip_loop`).
     effects: u32,
@@ -106,16 +112,19 @@ pub struct Machine {
     pages: Box<[u32; 2048]>,
     /// The SA-1 chip, in the cartridges that have one.
     sa1: Option<Box<Sa1>>,
-    /// The SuperFX chip, likewise, and the CPU cycles it is behind.
+    /// The SuperFX and CX4 chips, likewise. A cartridge has one at most.
     superfx: Option<Box<SuperFx>>,
-    superfx_owed: u32,
-    /// The SuperFX runs, and it has the ROM: `other_pages` are in use.
-    superfx_runs: bool,
+    cx4: Option<Box<Cx4>>,
+    /// The CPU cycles that chip is behind, and whether it runs.
+    chip_owed: u32,
+    chip_runs: bool,
+    /// The SuperFX has the ROM: `other_pages` are in use.
     superfx_has_rom: bool,
     other_pages: Box<[u32; 2048]>,
-    /// The DSP-1 chip, likewise.
+    /// The DSP-1 and S-DD1 chips, likewise.
     dsp1: Option<Box<Dsp1>>,
-    /// The SA-1 holds the CPU's IRQ line.
+    sdd1: Option<Box<Sdd1>>,
+    /// A chip holds the CPU's IRQ line.
     chip_irq: bool,
     /// Step through waits one instruction at a time, to test the short cuts.
     #[cfg(test)]
@@ -159,8 +168,8 @@ struct LoopMark {
     effects: u32,
 }
 
-/// How many CPU cycles the SuperFX may be behind.
-const SUPERFX_BATCH: u32 = 32;
+/// How many CPU cycles the SuperFX or CX4 may be behind.
+const CHIP_BATCH: u32 = 32;
 
 /// First CPU cycle of HBlank in a scanline: dot 256 of 341 (170.4 cycles).
 const HBLANK_CYCLE: u32 = 171;
@@ -200,6 +209,8 @@ impl Machine {
         let sa1 = (cart.mapping == Mapping::Sa1).then(Box::default);
         let dsp1 = cart.dsp1.then(Box::default);
         let superfx = (cart.mapping == Mapping::SuperFx).then(Box::default);
+        let cx4 = cart.cx4.then(Box::default);
+        let sdd1 = (cart.mapping == Mapping::Sdd1).then(Box::default);
         // The view without ROM, for when the SuperFX has it.
         let mut other_pages = pages.clone();
         for page in other_pages.iter_mut().filter(|p| **p & !PAGE_OFFSET == PAGE_ROM) {
@@ -215,6 +226,7 @@ impl Machine {
             htime: 0,
             vtime: 0,
             nmi_flag: false,
+            nmi_flag_read: false,
             irq_flag: false,
             nmi_request: false,
             in_vblank: false,
@@ -243,15 +255,18 @@ impl Machine {
             line_x: 0,
             line_cycles: 0,
             apu_owed: 0,
+            apu_ahead: 0,
             effects: 0,
             pages,
             sa1,
             superfx,
-            superfx_owed: 0,
-            superfx_runs: false,
+            cx4,
+            chip_owed: 0,
+            chip_runs: false,
             superfx_has_rom: false,
             other_pages,
             dsp1,
+            sdd1,
             chip_irq: false,
             #[cfg(test)]
             no_skips: false,
@@ -276,6 +291,7 @@ impl Machine {
         self.joypad_read = false;
         self.apu.reset();
         self.apu_owed = 0;
+        self.apu_ahead = 0;
         self.ppu.reset();
         self.cpu.reset();
         if let Some(dsp1) = &mut self.dsp1 {
@@ -283,8 +299,16 @@ impl Machine {
         }
         if let Some(superfx) = &mut self.superfx {
             **superfx = SuperFx::default();
-            self.superfx_owed = 0;
-            self.sync_superfx();
+        }
+        if let Some(cx4) = &mut self.cx4 {
+            **cx4 = Cx4::default();
+        }
+        self.chip_owed = 0;
+        self.sync_chip();
+        if let Some(sdd1) = &mut self.sdd1 {
+            **sdd1 = Sdd1::default();
+            self.cart.set_rom_blocks(sdd1::BLOCKS);
+            self.pages = build_pages(&self.cart);
         }
         if let Some(sa1) = &mut self.sa1 {
             sa1.reset(&mut self.cart);
@@ -332,12 +356,16 @@ impl Machine {
         ran
     }
 
-    /// Catch up with changes in the SuperFX that the hot paths keep copies of:
-    /// whether it runs and has the ROM, and the IRQ line.
-    fn sync_superfx(&mut self) {
+    /// Catch up with changes in the SuperFX or CX4 that the hot paths keep
+    /// copies of: whether it runs and has the ROM, and the IRQ line.
+    fn sync_chip(&mut self) {
+        if let Some(cx4) = &self.cx4 {
+            self.chip_irq = cx4.irq();
+            self.chip_runs = cx4.running();
+        }
         if let Some(superfx) = &self.superfx {
             self.chip_irq = superfx.irq();
-            self.superfx_runs = superfx.running();
+            self.chip_runs = superfx.running();
             if superfx.has_rom() != self.superfx_has_rom {
                 self.superfx_has_rom = !self.superfx_has_rom;
                 std::mem::swap(&mut self.pages, &mut self.other_pages);
@@ -345,22 +373,26 @@ impl Machine {
         }
     }
 
-    /// Run the SuperFX for `cycles` CPU cycles more, or only until it stops;
+    /// Run the SuperFX or CX4 for `cycles` CPU cycles more, or only until it stops;
     /// returns the cycles it ran. Few cycles are saved up, to save switching:
     /// the CPU sees the chip only in its registers, ROM and RAM, which catch
     /// up first, and in its IRQ.
-    fn run_superfx(&mut self, cycles: u32, now: bool) -> u32 {
-        let owed = self.superfx_owed;
-        self.superfx_owed += cycles;
-        if !now && self.superfx_owed < SUPERFX_BATCH {
+    fn run_chip(&mut self, cycles: u32, now: bool) -> u32 {
+        let owed = self.chip_owed;
+        self.chip_owed += cycles;
+        if !now && self.chip_owed < CHIP_BATCH {
             return cycles;
         }
-        let Some(superfx) = self.superfx.as_mut().filter(|_| self.superfx_runs) else {
-            self.superfx_owed = 0;
+        let due = std::mem::take(&mut self.chip_owed);
+        if !self.chip_runs {
             return cycles;
+        }
+        let ran = match (&mut self.superfx, &mut self.cx4) {
+            (Some(superfx), _) => superfx.run(&mut self.cart, due),
+            (_, Some(cx4)) => cx4.run(&mut self.cart, due),
+            _ => return cycles,
         };
-        let ran = superfx.run(&mut self.cart, std::mem::take(&mut self.superfx_owed));
-        self.sync_superfx();
+        self.sync_chip();
         ran.saturating_sub(owed)
     }
 
@@ -370,12 +402,19 @@ impl Machine {
             return self.cart.dsp1_status(addr).map(|s| if s { dsp1.status() } else { dsp1.read() });
         }
         if self.superfx.is_some() {
-            self.run_superfx(0, true);
+            self.run_chip(0, true);
             let superfx = self.superfx.as_mut()?;
             let value = superfx.snes_read(addr, self.open_bus);
             // Reading the status takes the IRQ back.
             self.chip_irq = superfx.irq();
             return value;
+        }
+        if self.cx4.is_some() {
+            self.run_chip(0, true);
+            return self.cx4.as_ref()?.snes_read(addr);
+        }
+        if let Some(sdd1) = &self.sdd1 {
+            return sdd1.read(&self.cart, addr);
         }
         self.sa1.as_mut()?.snes_read(&self.cart, addr, self.open_bus)
     }
@@ -390,10 +429,24 @@ impl Machine {
             return status.is_some();
         }
         if self.superfx.is_some() && self.cart.superfx_sees(addr) {
-            self.run_superfx(0, true);
+            self.run_chip(0, true);
             let taken = self.superfx.as_mut().is_some_and(|s| s.snes_write(&mut self.cart, addr, value));
             if taken {
-                self.sync_superfx();
+                self.sync_chip();
+            }
+            return taken;
+        }
+        if self.cx4.is_some() {
+            self.run_chip(0, true);
+            let taken = self.cx4.as_mut().is_some_and(|c| c.snes_write(addr, value));
+            self.sync_chip();
+            return taken;
+        }
+        if let Some(sdd1) = &mut self.sdd1 {
+            let blocks = self.cart.rom_blocks();
+            let taken = sdd1.write(&mut self.cart, addr, value);
+            if self.cart.rom_blocks() != blocks {
+                self.pages = build_pages(&self.cart);
             }
             return taken;
         }
@@ -499,15 +552,25 @@ impl Machine {
     /// $2140-$2143: reads return the SPC700's output ports, writes go to its
     /// input ports.
     fn apu_read(&mut self, off: u16) -> u8 {
-        self.sync_apu();
+        self.sync_apu_to_now();
         let i = (off - 0x2140) as usize;
         self.apu.apu_to_cpu[i]
     }
 
     fn apu_write(&mut self, off: u16, value: u8) {
-        self.sync_apu();
+        self.sync_apu_to_now();
         let i = (off - 0x2140) as usize;
         self.apu.cpu_to_apu[i] = value;
+    }
+
+    /// Run the APU up to this very cycle of the current CPU instruction, which
+    /// the frame loop has not counted yet.
+    fn sync_apu_to_now(&mut self) {
+        let counted = self.scanline * CYCLES_PER_LINE + self.line_cycles + self.apu_ahead;
+        let more = self.cycles_this_frame.saturating_sub(counted);
+        self.apu_ahead += more;
+        self.apu_owed += more as u64;
+        self.sync_apu();
     }
 
     /// Run the APU up to the end of the last finished CPU instruction. The
@@ -562,7 +625,13 @@ impl Machine {
             0x4210 => {
                 // RDNMI: NMI flag + CPU version (2). Here and below, the bits
                 // nothing drives keep the last value on the bus.
-                let v = (if self.nmi_flag { 0x80 } else { 0 }) | 0x02 | self.open_bus & 0x70;
+                // Scanlines advance between instructions, but one that is
+                // reading when VBlank starts sees it. A game that waits here
+                // with NMI on depends on that: its handler clears the flag.
+                let vblank = self.ppu.first_blank_line() as u32;
+                let early = self.scanline < vblank && self.cycles_this_frame > vblank * CYCLES_PER_LINE;
+                self.nmi_flag_read |= early;
+                let v = (if self.nmi_flag || early { 0x80 } else { 0 }) | 0x02 | self.open_bus & 0x70;
                 self.nmi_flag = false;
                 v
             }
@@ -804,8 +873,18 @@ impl Machine {
             let bank = (d.a1b as u32) << 16;
             // The source address wraps inside its bank.
             let mut src = d.a1t;
+            // The S-DD1 can put unpacked data in place of what is there.
+            let to_ppu = d.dmap & 0x80 == 0;
+            let sdd1 = self.sdd1.as_mut().filter(|_| to_ppu);
+            let mut unpacker = sdd1.and_then(|s| s.start(&self.cart, ch, bank | src as u32));
             for (_, offset) in (0..count).zip(unit.iter().cycle()) {
-                self.dma_byte(d.dmap, bank | src as u32, d.bbad.wrapping_add(*offset));
+                let reg = d.bbad.wrapping_add(*offset);
+                if let Some(unpacker) = &mut unpacker {
+                    let v = unpacker.next(&self.cart);
+                    self.dma_bwrite(reg, v);
+                } else {
+                    self.dma_byte(d.dmap, bank | src as u32, reg);
+                }
                 src = src.wrapping_add(step);
             }
             // 8 master clocks per byte, 6 per CPU cycle.
@@ -921,7 +1000,7 @@ impl Machine {
         if v == vblank {
             self.ppu.begin_vblank();
             // Start of VBlank: set the flag and fire NMI if enabled.
-            self.nmi_flag = true;
+            self.nmi_flag = !std::mem::take(&mut self.nmi_flag_read);
             self.ppu.nmi_flag = true;
             if self.nmitimen & 0x80 != 0 {
                 cpu.trigger_nmi();
@@ -1043,7 +1122,7 @@ impl Machine {
         let mut mark: Option<LoopMark> = None;
         // The SA-1 can end a wait at any time, so its games take no short cut
         // through loops, and sleep only until it raises an IRQ. So does a
-        // SuperFX, but only while it runs.
+        // SuperFX or CX4, but only while it runs.
         let alone = self.sa1.is_none();
         if let Some(sa1) = &mut self.sa1 {
             sa1.new_frame();
@@ -1057,8 +1136,8 @@ impl Machine {
                 cpu.in_interrupt = false;
                 let timer = self.irq_cycle().filter(|&at| at >= timed);
                 let n = timer.unwrap_or(CYCLES_PER_LINE) - self.line_cycles;
-                let n = if self.superfx_runs {
-                    self.run_superfx(n, true).max(1)
+                let n = if self.chip_runs {
+                    self.run_chip(n, true).max(1)
                 } else {
                     self.run_sa1(n, true)
                 };
@@ -1072,20 +1151,20 @@ impl Machine {
                 let used = self.cycles_this_frame - before;
                 if !alone {
                     self.run_sa1(used, false);
-                } else if self.superfx_runs {
-                    self.run_superfx(used, false);
+                } else if self.chip_runs {
+                    self.run_chip(used, false);
                 }
                 // A short jump backwards may be a loop that only waits.
-                if pc.wrapping_sub(cpu.pc) < 32 && pbr == cpu.pbr && alone && !self.superfx_runs && !self.stepping() {
+                if pc.wrapping_sub(cpu.pc) < 32 && pbr == cpu.pbr && alone && !self.chip_runs && !self.stepping() {
                     used + self.skip_loop(&cpu, &mut mark, cur_line, used, timed)
                 } else {
                     used
                 }
             };
-            if !alone || self.superfx.is_some() {
+            if !alone || self.superfx.is_some() || self.cx4.is_some() {
                 self.sync_interrupts(&mut cpu);
             }
-            self.apu_owed += used as u64;
+            self.apu_owed += (used - std::mem::take(&mut self.apu_ahead)) as u64;
             self.line_cycles += used;
             // Columns are rendered lazily: the whole line at its end, or in
             // pieces when a PPU register write lands mid-line (see ppu_write).
@@ -1351,7 +1430,14 @@ impl Machine {
         }
         if let Some(superfx) = &self.superfx {
             superfx.save(&mut w);
-            w.u32(self.superfx_owed);
+            w.u32(self.chip_owed);
+        }
+        if let Some(cx4) = &self.cx4 {
+            cx4.save(&mut w);
+            w.u32(self.chip_owed);
+        }
+        if let Some(sdd1) = &self.sdd1 {
+            sdd1.save(&self.cart, &mut w);
         }
         if let Some(sa1) = &self.sa1 {
             sa1.save(&mut w);
@@ -1433,8 +1519,17 @@ impl Machine {
         }
         if let Some(superfx) = &mut self.superfx {
             superfx.load(&mut r)?;
-            self.superfx_owed = r.u32()?.min(SUPERFX_BATCH);
-            self.sync_superfx();
+            self.chip_owed = r.u32()?.min(CHIP_BATCH);
+            self.sync_chip();
+        }
+        if let Some(cx4) = &mut self.cx4 {
+            cx4.load(&mut r)?;
+            self.chip_owed = r.u32()?.min(CHIP_BATCH);
+            self.sync_chip();
+        }
+        if let Some(sdd1) = &mut self.sdd1 {
+            sdd1.load(&mut r, &mut self.cart)?;
+            self.pages = build_pages(&self.cart);
         }
         if let Some(sa1) = &mut self.sa1 {
             sa1.load(&mut r, &mut self.cart)?;
@@ -2266,14 +2361,14 @@ mod tests {
             copy.run_frame();
             assert!(m.save() == copy.save(), "frame {frame}");
         }
-        m.superfx_owed = 5; // as in the middle of a frame
+        m.chip_owed = 5; // as in the middle of a frame
         let last = m.save();
-        m.superfx_owed = 0;
+        m.chip_owed = 0;
         m.load(&last).unwrap();
-        assert_eq!(m.superfx_owed, 5);
+        assert_eq!(m.chip_owed, 5);
         assert!(m.load(&last[..last.len() - 1]).is_err(), "cut short");
         m.reset();
-        assert!(!m.superfx_runs && !m.superfx_has_rom && m.map_read(0x00_8000) == 0x18);
+        assert!(!m.chip_runs && !m.superfx_has_rom && m.map_read(0x00_8000) == 0x18);
     }
 
     /// The DSP-1 answers at its board's addresses, to the CPU and to DMA, and
@@ -2342,5 +2437,150 @@ mod tests {
     fn plain_cartridges_have_no_sa1() {
         let mut m = test_machine(vec![0u8; 0x8000]);
         assert!(m.sa1.is_none() && m.chip_read(0x3000).is_none() && !m.chip_write(0x3000, 1));
+    }
+
+    /// A small LoROM program with a chip or none: `main` runs in emulation
+    /// mode off, 8-bit A; `nmi` is its handler.
+    fn program(chipset: u8, main: &[u8], nmi: &[u8], data: &[(usize, &[u8])]) -> Machine {
+        let end = data.iter().map(|(at, bytes)| at + bytes.len()).max().unwrap_or(0);
+        let mut rom = vec![0u8; end.next_power_of_two().max(0x1_0000)];
+        rom[0x7FC0..0x7FD5].copy_from_slice(b"PROGRAM TEST         ");
+        rom[0x7FD5..0x7FD7].copy_from_slice(&[0x20, chipset]);
+        rom[0x7FEA..0x7FEC].copy_from_slice(&0x9000u16.to_le_bytes());
+        rom[0x7FFC..0x7FFE].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom[..4].copy_from_slice(&[0x18, 0xFB, 0xE2, 0x20]);
+        rom[4..4 + main.len()].copy_from_slice(main);
+        rom[0x1000..0x1000 + nmi.len()].copy_from_slice(nmi);
+        for (at, bytes) in data {
+            rom[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut m = Machine::new(Cartridge::from_sfc(&rom).unwrap());
+        m.reset();
+        m
+    }
+
+    /// Street Fighter Alpha 2 waits for the VBlank flag with NMI on, while
+    /// its handler clears it. Only a read just as VBlank starts sees it.
+    #[test]
+    fn a_wait_for_vblank_can_beat_the_nmi() {
+        // LDA $4210; AND #$80; BEQ; INC $10; BRA
+        let wait = [0xAD, 0x10, 0x42, 0x29, 0x80, 0xF0, 0xF9, 0xE6, 0x10, 0x80, 0xF5];
+        let handler = [0xAD, 0x10, 0x42, 0xE6, 0x11, 0x40]; // LDA $4210; INC $11; RTI
+        let mut m = program(0, &[&stores(&[(0x4200, 0x80)])[..], &wait].concat(), &handler, &[]);
+        (0..60).for_each(|_| m.run_frame());
+        assert!(m.wram[0x10] >= 5, "{} of 60", m.wram[0x10]);
+        assert_eq!(m.wram[0x11], 60, "the NMI always comes");
+        // Without NMI the loop sees each VBlank once.
+        let mut m = program(0, &wait, &[], &[]);
+        (0..60).for_each(|_| m.run_frame());
+        assert_eq!(m.wram[0x10], 60);
+    }
+
+    /// The sound CPU keeps its pace however often the game looks at its
+    /// ports, and is never behind when it does.
+    #[test]
+    fn looking_at_the_sound_ports_costs_no_time() {
+        let clock = |m: &Machine| m.apu.cycles as i64 + m.apu.spc_pending;
+        let mut idle = program(0, &[0x80, 0xFE], &[], &[]);
+        let mut busy = program(0, &[0xAD, 0x40, 0x21, 0x8D, 0x41, 0x21, 0x80, 0xF8], &[], &[]);
+        for _ in 0..10 {
+            idle.run_frame();
+            busy.run_frame();
+        }
+        let want = 10 * 262 * 227 * 1024 / 3579;
+        let (idle, now) = (clock(&idle), clock(&busy));
+        assert!((idle - want).abs() < 20 && (now - want).abs() < 20, "{idle} {now} {want}");
+        // Four cycles into LDA $2140, of which none is counted yet.
+        busy.apu_pending = 0;
+        let before = clock(&busy);
+        busy.cycles_this_frame += 7;
+        busy.map_read(0x2140);
+        busy.map_read(0x2140);
+        assert_eq!((clock(&busy) - before, busy.apu_ahead), (2, 7));
+    }
+
+    /// The console starts the CX4 and sleeps until its IRQ, over and over.
+    fn cx4_machine() -> Machine {
+        let mut main = stores(&[(0x7F4A, 0xC0)]);
+        let round = [&stores(&[(0x7F4F, 0)])[..], &[0xCB, 0xE6, 0x30], &stores(&[(0x7F51, 1), (0x7F51, 0)])].concat();
+        main.extend(&round);
+        main.extend([0x80, (!(round.len() as u8 + 1))]);
+        // A = R0 + 1; R0 = A; HALT
+        program(0xF3, &main, &[], &[(0x4000, &[0x60, 0x60, 0x01, 0x84, 0x60, 0xE0, 0x00, 0xFC])])
+    }
+
+    #[test]
+    fn the_cx4_and_the_cpu_take_turns() {
+        let mut m = cx4_machine();
+        m.run_frame();
+        let rounds = m.map_read(0x7F80) as u32 | (m.map_read(0x7F81) as u32) << 8;
+        assert_eq!(rounds as u8, m.wram[0x30].wrapping_add(rounds.wrapping_sub(m.wram[0x30] as u32) as u8 & 1));
+        assert!(rounds > 1000, "{rounds}");
+        // DMA sees its RAM.
+        m.dma_awrite(0x6123, 0x5A);
+        assert_eq!(m.dma_aread(0x6123), 0x5A);
+        m.reset();
+        assert!(!m.chip_runs && !m.chip_irq && m.map_read(0x7F80) == 0);
+    }
+
+    #[test]
+    fn cx4_states_continue_exactly() {
+        let mut m = cx4_machine();
+        for frame in 0..4 {
+            // Also in the middle of loading the program.
+            if frame == 0 {
+                m.map_write(0x7F4A, 0xC0);
+                m.map_write(0x7F48, 1);
+                m.run_chip(40, true);
+                assert!(m.chip_runs);
+            }
+            let state = m.save();
+            let mut copy = cx4_machine();
+            copy.load(&state).unwrap();
+            assert!(copy.save() == state && copy.chip_runs == m.chip_runs);
+            m.run_frame();
+            copy.run_frame();
+            assert!(m.save() == copy.save(), "frame {frame}");
+            assert!(m.load(&state[..state.len() - 1]).is_err(), "cut short");
+            m = copy;
+        }
+        m.chip_owed = 5; // as in the middle of a frame
+        let state = m.save();
+        m.chip_owed = 0;
+        m.load(&state).unwrap();
+        assert_eq!(m.chip_owed, 5);
+    }
+
+    /// DMA from the S-DD1 unpacks once per transfer, and its blocks are part
+    /// of a state.
+    #[test]
+    fn the_sdd1_unpacks_during_dma() {
+        let mut m = program(0x43, &[0x80, 0xFE], &[], &[(0x2000, &[0xC0, 0, 0, 0]), (0x10_0000, &[0x99; 8])]);
+        let copy = |m: &mut Machine| {
+            // 8 bytes from $C02000, fixed, to WRAM at $1000.
+            for (reg, value) in [(0x2181, 0), (0x2182, 0x10), (0x2183, 0), (0x4310, 0x08), (0x4311, 0x80), (0x4312, 0),
+                (0x4313, 0x20), (0x4314, 0xC0), (0x4315, 8), (0x4316, 0), (0x420B, 2)] {
+                m.map_write(reg, value);
+            }
+            m.wram[0x1000..0x1008].to_vec()
+        };
+        assert_eq!(copy(&mut m), [0xC0; 8], "plain");
+        m.map_write(0x4800, 2);
+        m.map_write(0x4801, 2);
+        assert_eq!(copy(&mut m), [0; 8], "unpacked");
+        assert_eq!(m.map_read(0x4801), 0);
+        assert_eq!(copy(&mut m), [0xC0; 8], "plain again");
+        // The ROM's second MiB in place of the first.
+        assert_eq!(m.map_read(0xC0_0000), 0x18);
+        m.map_write(0x4804, 1);
+        assert_eq!(m.map_read(0xC0_0000), 0x99);
+        m.map_write(0x4801, 2);
+        let state = m.save();
+        m.reset();
+        assert_eq!((m.map_read(0x4804), m.map_read(0x4801), m.map_read(0xC0_0000)), (0, 0, 0x18));
+        m.load(&state).unwrap();
+        assert!(m.save() == state);
+        assert_eq!((m.map_read(0x4804), m.map_read(0x4800), m.map_read(0x4801)), (1, 2, 2));
+        assert_eq!(m.map_read(0xC0_0000), 0x99);
     }
 }

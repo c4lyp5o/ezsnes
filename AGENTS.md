@@ -29,7 +29,7 @@ Guidance for AI coding agents working on ezsnes, one of the ez* apps. Humans:
   ```
 
 - The default build is headless with no GUI dependencies; the window is behind `--features window`. Keep it that way.
-- SA-1 (`src/sa1.rs`), SuperFX (`src/superfx.rs`) and DSP-1 (`src/dsp1.rs`) cartridges run. A cartridge with any other coprocessor chip (DSP-2/3/4, S-DD1, SPC7110, CX4, OBC1, S-RTC) or ExHiROM is refused at load with a message naming the chip; never run it with the wrong banks.
+- SA-1 (`src/sa1.rs`), SuperFX (`src/superfx.rs`), DSP-1 (`src/dsp1.rs`), CX4 (`src/cx4.rs`) and S-DD1 (`src/sdd1.rs`) cartridges run, and ExHiROM. A cartridge with any other coprocessor chip (DSP-2/3/4, SPC7110, OBC1, S-RTC) is refused at load with a message naming the chip; never run it with the wrong banks.
 - Timing is scanline-driven, not dot-exact. Mid-line register writes are quantised to the CPU cycle that made them. Dot-exact PPU timing is a deliberate, open decision; don't change the model without the owner.
 - CPU accuracy changes must keep the SingleStepTests vectors at 0 failed (65816: 10,240 cases; SPC700: 51,200 cases) and the save-state round trip byte-identical.
 - The app is named `ezsnes`, lowercase, in UI and docs.

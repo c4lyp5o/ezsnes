@@ -6,6 +6,7 @@
 pub mod apu;
 pub mod cartridge;
 pub mod cli;
+pub mod cx4;
 pub mod dsp;
 pub mod dsp1;
 pub mod frame;
@@ -18,6 +19,7 @@ pub mod present;
 pub mod rewind;
 pub mod romzip;
 pub mod sa1;
+pub mod sdd1;
 pub mod spc700;
 pub mod state;
 pub mod superfx;

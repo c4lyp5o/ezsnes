@@ -11,7 +11,10 @@ the ares implementations (`ares/component/processor/spc700` and
 `ares/sfc/dsp`). The PPU's Mode 7 and offset-per-tile follow ares' PPU, and
 the SA-1's registers (`src/sa1.rs`) follow `ares/sfc/coprocessor/sa1`. The
 SuperFX (`src/superfx.rs`) is a port of `ares/component/processor/gsu` and
-`ares/sfc/coprocessor/superfx`.
+`ares/sfc/coprocessor/superfx`, the CX4 (`src/cx4.rs`) of
+`ares/component/processor/hg51b` and `ares/sfc/coprocessor/hitachidsp`, and the
+S-DD1 (`src/sdd1.rs`) of `ares/sfc/coprocessor/sdd1`, whose unpacking goes back
+to Andreas Naive's work on the format.
 
 > Copyright (c) 2004-2025 ares team, Near et al
 >
