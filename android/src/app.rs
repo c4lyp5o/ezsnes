@@ -146,6 +146,17 @@ fn load_state(m: &mut Machine, path: &Path) -> Result<(), String> {
     })
 }
 
+/// Rename a save file that cannot be used to the first free `.sav.old1`, 2...
+fn set_aside(file: &Path) -> std::io::Result<()> {
+    let free = (1u32..).map(|n| file.with_extension(format!("sav.old{n}"))).find(|p| !p.exists());
+    std::fs::rename(file, free.expect("a free name"))
+}
+
+/// When a file was last written, if it is there.
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn sound_label(on: bool) -> String {
     format!("Sound: {}", if on { "on" } else { "off" })
 }
@@ -272,20 +283,28 @@ impl App {
                 return false;
             }
         };
+        // First, as it may be this very game that is running.
+        self.keep_place();
         let battery = self.store.battery(rom);
+        let mut keep = cart.battery;
         if cart.battery
             && battery.exists()
             && let Err(e) = cart.load_battery(&battery)
         {
+            // The game will write its own: never over this one.
+            keep = set_aside(&battery).is_ok();
             self.toast(format!("Save RAM not loaded: {e}"));
         }
-        self.flush_battery();
         let mut m = Machine::new(cart);
         m.reset();
-        if resume && load_state(&mut m, &self.store.resume(rom)).is_ok() {
+        let place = self.store.resume(rom);
+        // Save RAM newer than the place kept: the app was killed since. Going
+        // back there would undo what was saved in the game.
+        let stale = m.cart.battery && modified(&battery) > modified(&place);
+        if resume && !stale && load_state(&mut m, &place).is_ok() {
             self.toast("Resumed where you left off");
         }
-        self.battery = m.cart.battery.then(|| (battery, m.cart.sram.clone()));
+        self.battery = keep.then(|| (battery, m.cart.sram.clone()));
         self.machine = Some(m);
         self.settings.rom = Some(rom.to_path_buf());
         self.save_settings();
@@ -325,16 +344,15 @@ impl App {
         self.battery_checked = Instant::now();
         let (Some(m), Some((path, saved))) = (&self.machine, &mut self.battery) else { return };
         if m.cart.sram != *saved {
-            let result = write_file(path, &m.cart.sram);
-            saved.clone_from(&m.cart.sram);
-            if let Err(e) = result {
-                self.toast(format!("Save RAM not written: {e}"));
+            match write_file(path, &m.cart.sram) {
+                Ok(()) => saved.clone_from(&m.cart.sram),
+                Err(e) => self.toast(format!("Save RAM not written: {e}")),
             }
         }
     }
 
-    /// The app is going to the background (or away): keep everything.
-    pub fn suspend(&mut self) {
+    /// Write the battery RAM, then where the game is: it must be the newer.
+    fn keep_place(&mut self) {
         self.flush_battery();
         if let (Some(m), Some(rom)) = (&self.machine, &self.settings.rom) {
             let path = self.store.resume(rom);
@@ -342,6 +360,11 @@ impl App {
                 self.toast(format!("Could not keep your place: {e}"));
             }
         }
+    }
+
+    /// The app is going to the background (or away): keep everything.
+    pub fn suspend(&mut self) {
+        self.keep_place();
         if self.screen == Screen::Playing {
             self.screen = Screen::Menu;
         }
@@ -853,6 +876,98 @@ mod tests {
         let path = roms.join("tiny.sfc");
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    /// A game with a battery, and the app playing it.
+    fn battery_game(name: &str) -> (PathBuf, PathBuf, App) {
+        let dir = temp_store(name);
+        let rom = tiny_rom(&dir);
+        let mut bytes = std::fs::read(&rom).unwrap();
+        (bytes[0x7fd6], bytes[0x7fd8]) = (2, 3);
+        std::fs::write(&rom, bytes).unwrap();
+        let mut app = App::new(dir.clone(), (1200, 540));
+        app.settings.tips_seen = true;
+        app.boot(&rom, false);
+        (dir, rom, app)
+    }
+
+    /// The first byte of save RAM, in the running game and in its file.
+    fn saved(app: &App, rom: &Path) -> (u8, u8) {
+        let file = std::fs::read(app.store.battery(rom)).unwrap();
+        (app.machine.as_ref().unwrap().cart.sram[0], file[0])
+    }
+
+    #[test]
+    fn a_save_made_just_before_a_reset_is_there_after_it() {
+        let (dir, rom, mut app) = battery_game("reset");
+        app.machine.as_mut().unwrap().cart.sram[0] = 7;
+        app.open_menu();
+        app.menu_item(MENU.iter().position(|&m| m == "Reset game").unwrap());
+        assert_eq!(saved(&app, &rom), (7, 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changing_games_and_back_keeps_the_place_and_the_save() {
+        let (dir, rom, mut app) = battery_game("change");
+        let other = dir.join("roms").join("other.sfc");
+        std::fs::copy(&rom, &other).unwrap();
+        app.suspend();
+        app.machine.as_mut().unwrap().cart.sram[0] = 7;
+        app.machine.as_mut().unwrap().run_frame();
+        app.boot(&other, true);
+        assert_eq!(app.machine.as_ref().unwrap().cart.sram[0], 0, "each game has its own");
+        app.boot(&rom, true);
+        assert_eq!(saved(&app, &rom), (7, 7));
+        assert_eq!(app.machine.as_ref().unwrap().frame_count, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_newer_than_the_place_kept_wins() {
+        let (dir, rom, mut app) = battery_game("crash");
+        app.machine.as_mut().unwrap().run_frame();
+        app.suspend();
+        // Nothing newer: go on from there.
+        let mut app = App::new(dir.clone(), (1200, 540));
+        assert_eq!(app.machine.as_ref().unwrap().frame_count, 1);
+        // A save, and then the phone dies.
+        std::thread::sleep(Duration::from_millis(20));
+        app.machine.as_mut().unwrap().cart.sram[0] = 7;
+        app.flush_battery();
+        drop(app);
+        let app = App::new(dir.clone(), (1200, 540));
+        assert_eq!(saved(&app, &rom), (7, 7));
+        assert_eq!(app.machine.as_ref().unwrap().frame_count, 0, "from the title, with the save");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_that_could_not_be_written_is_tried_again() {
+        let (dir, rom, mut app) = battery_game("full");
+        // A file where the folder should be.
+        std::fs::write(dir.join("saves"), b"").unwrap();
+        app.machine.as_mut().unwrap().cart.sram[0] = 7;
+        app.flush_battery();
+        std::fs::remove_file(dir.join("saves")).unwrap();
+        app.flush_battery();
+        assert_eq!(saved(&app, &rom), (7, 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_file_that_does_not_fit_is_kept_aside() {
+        let (dir, rom, mut app) = battery_game("misfit");
+        let file = app.store.battery(&rom);
+        for n in [1u8, 2] {
+            write_file(&file, &[n; 100]).unwrap();
+            app.boot(&rom, false);
+            app.machine.as_mut().unwrap().cart.sram[0] = 7;
+            app.flush_battery();
+            assert_eq!(saved(&app, &rom), (7, 7));
+            assert_eq!(std::fs::read(file.with_extension(format!("sav.old{n}"))).unwrap(), [n; 100]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Writes what the screen looks like to PPM files, for a look by eye:

@@ -70,6 +70,9 @@
 
 ### Fixed
 
+- Android: an in-game save is no longer lost when you reset within two seconds
+  of making it, change games and come back, or the phone dies; a save that could
+  not be written is tried again, and a save file that does not fit is kept.
 - Bright see-through effects are no longer too dark: white blended half and
   half with white came out grey.
 - Games that draw 239 lines are placed as on a TV, and get their VBlank at the
