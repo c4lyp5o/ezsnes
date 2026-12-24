@@ -1,6 +1,6 @@
 name: release
 
-# Push a tag like v0.1.0 to build every platform and publish a GitHub release
+# Push a tag like v1.0.0 to build every platform and publish a GitHub release
 # (notes from CHANGELOG.md's section for that version). Run it by hand
 # (workflow_dispatch) to build everything without publishing.
 on:

@@ -1,6 +1,6 @@
 [package]
 name = "ezsnes"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "A Super Nintendo Entertainment System emulator written from scratch to learn the hardware. Single binary, software PPU, built to run well on slow PCs."
 license = "MIT"

@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-25
+## [1.0.0] - 2026-12-25
 
 First release: a Super Nintendo emulator for Windows, Linux, macOS and Android,
 written from scratch.
