@@ -257,6 +257,11 @@ Mortal Kombat 3, Super Mario RPG (SA-1), Super Mario Kart and Pilotwings
 (DSP-1), Star Fox, Yoshi's Island and Doom (SuperFX), Mega Man X2 and X3 (CX4),
 Star Ocean and Street Fighter Alpha 2 (S-DD1), and Tales of Phantasia (ExHiROM).
 
+The sound was compared with the ares DSP on what 17 games send to it: 30
+seconds each, 32.6 million samples, every register write at its own cycle.
+Sixteen games are identical. Star Fox differs in 0.9% of its samples, probably
+where its program rewrites memory the chip is reading.
+
 The picture has also been compared with the reference pictures of 83 public
 test programs by PeterLemon (krom): 72 differ in under 1% of the pixels. The
 other 11 move, wait for a button, or have a reference that is shifted. With the

@@ -7,7 +7,8 @@
 //! (`pacat`, `pw-cat` or `aplay`), so nothing is linked for it.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::f64::consts::PI;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// Samples per second, of the SNES DSP and of what is played on Linux.
 pub const RATE: f64 = 32_040.0;
@@ -22,15 +23,24 @@ const MOST: usize = 4 * TARGET as usize;
 const STEER: f64 = 0.5;
 const LEARN: f64 = 0.4;
 const SMOOTH: f64 = 0.1;
+/// Deliveries never come quite evenly. Steer fully only when the queue is
+/// this far off, and by the square less nearer to right: at full speed the
+/// pitch then stays within a cent or so.
+const FAR: f64 = 0.5;
+const GENTLEST: f64 = 0.01;
+/// Samples that make up one played, and the points between two samples for
+/// which their weights are worked out.
+const TAPS: usize = 32;
+const PHASES: usize = 256;
 /// Without the frame cap the game can run faster than real time.
 const FASTEST: f64 = 4.0;
 
 /// The game's samples, played at the speed they come.
 pub struct Stream {
     queue: VecDeque<[i16; 2]>,
-    /// The four frames around the point being played, and how far that is
-    /// from the second to the third.
-    near: [[f32; 2]; 4],
+    /// The frames around the point being played, and how far that is from the
+    /// last of the first half to the next.
+    near: [[f32; 2]; TAPS],
     at: f64,
     /// Playing speed, 1 is real time.
     speed: f64,
@@ -49,7 +59,7 @@ impl Default for Stream {
     fn default() -> Self {
         Stream {
             queue: VecDeque::new(),
-            near: [[0.0; 2]; 4],
+            near: [[0.0; 2]; TAPS],
             at: 0.0,
             speed: 1.0,
             excess: 0.0,
@@ -104,12 +114,13 @@ impl Stream {
             self.speed = (self.queue.len() as f64 / RATE / self.filling).clamp(0.05, FASTEST);
             self.playing = true;
             (self.filling, self.excess, self.at, self.gain) = (0.0, 0.0, 0.0, 0.0);
-            self.near = [[0.0; 2]; 4];
+            self.near = [[0.0; 2]; TAPS];
         }
         let excess = (self.queue.len() as f64 / TARGET - 1.0).clamp(-1.0, 1.0);
         self.excess += (excess - self.excess) * (time / SMOOTH).min(1.0);
-        self.speed = (self.speed + LEARN * self.excess * time).clamp(0.05, FASTEST);
-        let step = self.speed * (1.0 + STEER * self.excess) * RATE / rate;
+        let force = (self.excess / FAR).powi(2).clamp(GENTLEST, 1.0);
+        self.speed = (self.speed + LEARN * force * self.excess * time).clamp(0.05, FASTEST);
+        let step = self.speed * (1.0 + STEER * force * self.excess) * RATE / rate;
         for o in out {
             self.at += step;
             while self.at >= 1.0 && self.playing {
@@ -117,7 +128,7 @@ impl Stream {
                 match self.queue.pop_front() {
                     Some(frame) => {
                         self.near.rotate_left(1);
-                        self.near[3] = frame.map(|s| f32::from(s) / 32768.0);
+                        self.near[TAPS - 1] = frame.map(|s| f32::from(s) / 32768.0);
                     }
                     None => self.stop(),
                 }
@@ -127,8 +138,7 @@ impl Stream {
                 continue;
             }
             self.gain = (self.gain + 0.004).min(1.0);
-            let t = self.at as f32;
-            self.last = [0, 1].map(|c| self.gain * cubic(self.near.map(|f| f[c]), t));
+            self.last = between(&self.near, self.at).map(|v| self.gain * v);
             *o = self.last;
         }
     }
@@ -139,12 +149,44 @@ impl Stream {
     }
 }
 
-/// Between `b` and `c` at `t`, a smooth curve through all four (Catmull-Rom).
-fn cubic([a, b, c, d]: [f32; 4], t: f32) -> f32 {
-    let (p, q) = (c - a, d - b);
-    let r = 2.0 * (b - c);
-    let v = b + 0.5 * t * (p + t * (-2.0 * p - q - 3.0 * r + t * (p + q + 2.0 * r)));
-    v.clamp(-1.0, 1.0)
+/// The weights of the samples around each point: a sinc under a Kaiser window,
+/// which keeps what the SNES can play and nothing above it. A plain curve
+/// through the samples adds tones of its own to anything high.
+static WEIGHTS: LazyLock<Vec<[f32; TAPS]>> = LazyLock::new(|| {
+    /// The Bessel function that shapes the window.
+    fn bessel(x: f64) -> f64 {
+        let term = |t: &mut f64, k: i32| {
+            *t *= (x / 2.0 / f64::from(k)).powi(2);
+            Some(*t)
+        };
+        1.0 + (1..30).scan(1.0, term).sum::<f64>()
+    }
+    let half = TAPS as f64 / 2.0;
+    let weights = |phase: usize| {
+        let at = half - 1.0 + phase as f64 / PHASES as f64;
+        let w: [f64; TAPS] = std::array::from_fn(|i| {
+            let x = i as f64 - at;
+            let sinc = if x == 0.0 { 1.0 } else { (PI * x).sin() / (PI * x) };
+            sinc * bessel(6.5 * (1.0 - (x / half).powi(2)).max(0.0).sqrt())
+        });
+        let sum: f64 = w.iter().sum();
+        w.map(|w| (w / sum) as f32)
+    };
+    (0..=PHASES).map(weights).collect()
+});
+
+/// The sound `at` (0 to 1) of the way between the middle two of `near`.
+fn between(near: &[[f32; 2]; TAPS], at: f64) -> [f32; 2] {
+    let at = at * PHASES as f64;
+    let phase = (at as usize).min(PHASES - 1);
+    let t = (at - phase as f64) as f32;
+    let mut out = [0.0; 2];
+    for ((frame, a), b) in near.iter().zip(&WEIGHTS[phase]).zip(&WEIGHTS[phase + 1]) {
+        let w = a + (b - a) * t;
+        out[0] += frame[0] * w;
+        out[1] += frame[1] * w;
+    }
+    out.map(|v| v.clamp(-1.0, 1.0))
 }
 
 /// The sound card, playing what it is fed.
@@ -161,6 +203,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Sound {
     pub fn open() -> Result<Self, String> {
+        LazyLock::force(&WEIGHTS); // Not while the sound card waits.
         let stream = Arc::new(Mutex::new(Stream::default()));
         let trouble = Arc::new(Mutex::new(None));
         let device = device::Device::open(stream.clone(), trouble.clone())?;
@@ -482,6 +525,53 @@ mod tests {
         let long = ups.windows(74).map(|w| (w[73] - w[0]) as f64);
         let (lo, hi) = long.fold((f64::MAX, 0.0f64), |(a, b), v| (a.min(v), b.max(v)));
         assert!(hi / lo < 1.01, "{lo}..{hi}");
+    }
+
+    /// At full speed the pitch holds, however the deliveries fall: here up to
+    /// 4 ms late, to a card that takes 20 ms at a time, as phones do.
+    #[test]
+    fn full_speed_does_not_wobble() {
+        let mut s = Stream::default();
+        let (mut out, mut block) = (Vec::new(), [[0.0; 2]; 960]);
+        let (mut made, mut frame, mut next, mut dice) = (0, 0, 0.0, 1u32);
+        for k in 0..600 {
+            while next <= f64::from(k) * 0.02 {
+                frame += 1;
+                let time = f64::from(frame) / 60.0988;
+                let upto = (time * RATE) as i32;
+                let tone = |n| (f64::from(n) / RATE * 1000.0 * std::f64::consts::TAU).sin();
+                let new: Vec<i16> = (made..upto).flat_map(|n| [(tone(n) * 16000.0) as i16; 2]).collect();
+                s.feed(&new);
+                made = upto;
+                dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                next = time + 0.004 * f64::from(dice >> 16) / 65536.0;
+            }
+            s.play(&mut block, 48_000.0);
+            out.extend(block.iter().map(|f| f[0]));
+        }
+        let tail = &out[out.len() - 6 * 48_000..];
+        let ups: Vec<f64> = (1..tail.len())
+            .filter(|&i| tail[i - 1] < 0.0 && tail[i] >= 0.0)
+            .map(|i| i as f64 - f64::from(tail[i] / (tail[i] - tail[i - 1])))
+            .collect();
+        let long = ups.windows(51).map(|w| w[50] - w[0]);
+        let (lo, hi) = long.fold((f64::MAX, 0.0f64), |(a, b), v| (a.min(v), b.max(v)));
+        assert!(hi / lo < 1.006, "{lo}..{hi}");
+    }
+
+    /// Between two samples of a high tone is that tone and nothing else.
+    #[test]
+    fn high_tones_stay_clean() {
+        for hz in [1_000.0, 8_000.0, 12_000.0] {
+            let tone = |at: f64| (at / RATE * hz * std::f64::consts::TAU).sin() * 0.5;
+            for k in 0..500 {
+                let near = std::array::from_fn(|i| [tone((k + i) as f64) as f32, 0.0]);
+                let at = k as f64 / 500.0;
+                let want = tone(k as f64 + (TAPS / 2 - 1) as f64 + at);
+                let got = between(&near, at);
+                assert!((f64::from(got[0]) - want).abs() < 0.003, "{hz} Hz: {got:?} {want}");
+            }
+        }
     }
 
     #[test]

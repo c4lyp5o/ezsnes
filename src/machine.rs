@@ -26,6 +26,9 @@ pub const LINES_PER_FRAME: u32 = 262;
 /// One dot is 4 master clocks; one CPU cycle is 6 master clocks.
 /// So one scanline is 341*4/6 = 227.33 CPU cycles.
 pub const CYCLES_PER_LINE: u32 = 227;
+/// SPC700 cycles per CPU cycle: 32,040 samples of 32 cycles in the time of
+/// 60.0988 frames as long as ours.
+const APU_CLOCK: (u64, u64) = (181, 631);
 /// CPU cycles in one NTSC frame (357368 master clocks / 6).
 pub const CYCLES_PER_FRAME: u32 = 59_561;
 
@@ -285,6 +288,7 @@ impl Machine {
         self.scanline = 0;
         self.dot = 0;
         self.cycles_this_frame = 0;
+        self.line_cycles = 0;
         self.nmi_request = false;
         self.hdma_enable = 0;
         self.auto_joy = false;
@@ -576,10 +580,9 @@ impl Machine {
     /// Run the APU up to the end of the last finished CPU instruction. The
     /// two only meet at the four ports, so it need not run in between.
     fn sync_apu(&mut self) {
-        // Clock the SPC700: 1.024 MHz against the CPU's 3.579545 MHz.
-        self.apu_pending += std::mem::take(&mut self.apu_owed) * 1024;
-        let spc = self.apu_pending / 3579;
-        self.apu_pending %= 3579;
+        self.apu_pending += std::mem::take(&mut self.apu_owed) * APU_CLOCK.0;
+        let spc = self.apu_pending / APU_CLOCK.1;
+        self.apu_pending %= APU_CLOCK.1;
         if spc > 0 {
             self.apu.run_cycles(spc);
         }
@@ -1106,14 +1109,15 @@ impl Machine {
 
     /// Run until the next frame is complete. Returns the frame in RGB.
     pub fn run_frame(&mut self) {
-        self.cycles_this_frame = 0;
+        // An instruction or a DMA can end well inside the next frame. That
+        // time is part of it: dropped, the sound would run ahead of the game.
+        self.cycles_this_frame = self.line_cycles;
         self.scanline = 0;
         self.dot = 0;
 
         // The CPU runs in bursts; after each burst we advance the scanline
         // clock by the cycles consumed. A scanline is 227 CPU cycles.
         let mut cur_line = 0u32;
-        self.line_cycles = 0;
 
         // The CPU borrows the rest of the machine as its bus, so it lives
         // outside for the whole frame.
@@ -1130,7 +1134,9 @@ impl Machine {
         // The first cycle of this line the H/V timer has not looked at.
         let mut timed = 0;
         'frame: while cur_line < LINES_PER_FRAME {
-            let used = if cpu.halted() && !self.stepping() {
+            let used = if self.line_cycles >= CYCLES_PER_LINE {
+                0 // The last frame's DMA took this line and maybe more.
+            } else if cpu.halted() && !self.stepping() {
                 // Nothing happens before the next scanline event: sleep
                 // through the whole wait instead of one cycle at a time.
                 cpu.in_interrupt = false;
@@ -1190,6 +1196,7 @@ impl Machine {
         }
         self.cpu = cpu;
         self.sync_apu();
+        self.apu.sync_dsp();
         self.render_line = -1;
         self.line_x = 0;
         self.frame_count += 1;
@@ -2487,7 +2494,8 @@ mod tests {
             idle.run_frame();
             busy.run_frame();
         }
-        let want = 10 * 262 * 227 * 1024 / 3579;
+        // 32,040 samples of 32 cycles a second, at 60.0988 frames a second.
+        let want = (10.0 * 32_040.0 * 32.0 / crate::pace::SNES_FPS) as i64;
         let (idle, now) = (clock(&idle), clock(&busy));
         assert!((idle - want).abs() < 20 && (now - want).abs() < 20, "{idle} {now} {want}");
         // Four cycles into LDA $2140, of which none is counted yet.
@@ -2497,6 +2505,27 @@ mod tests {
         busy.map_read(0x2140);
         busy.map_read(0x2140);
         assert_eq!((clock(&busy) - before, busy.apu_ahead), (2, 7));
+    }
+
+    /// A DMA over the end of a frame takes its time from the next one, or the
+    /// music would speed up.
+    #[test]
+    fn a_dma_over_the_end_of_a_frame_costs_no_time() {
+        // Again and again 32 KB to $2180, most of a frame each.
+        let dma = [(0x4300, 0), (0x4301, 0x80), (0x4304, 0), (0x4305, 0), (0x4306, 0x80), (0x420B, 1)];
+        let mut code = stores(&dma);
+        code.extend([0x80, (-(code.len() as i32) - 2) as u8]);
+        let mut m = program(0, &code, &[], &[]);
+        let mut samples = 0;
+        for _ in 0..60 {
+            m.run_frame();
+            samples += m.apu.drain_samples().len() / 2;
+        }
+        // A second is 32,040 samples; one DMA can be over the end.
+        let want = (60.0 * 32_040.0 / crate::pace::SNES_FPS) as i64;
+        assert!((samples as i64 - want).abs() < 400, "{samples} {want}");
+        m.reset();
+        assert_eq!(m.line_cycles, 0, "a reset forgets it");
     }
 
     /// The console starts the CX4 and sleeps until its IRQ, over and over.

@@ -78,6 +78,12 @@
   there, got "no", and listened to port 2.
 - The story text of Yoshi's Island shows. HDMA channels switched on in the
   middle of a frame did nothing.
+- Music keeps its pitch and speed. Whenever a game copied much data at the end
+  of a frame, the sound chip ran ahead: up to 17% in A Link to the Past.
+- Sound is clean and steady through the speakers. High notes came with false
+  tones nearly as loud, and the pitch wavered by up to a third of a semitone.
+- Notes start and change at the exact cycle the game's music program asks for,
+  and the sound chip runs at its real 32,040 samples a second, not 31,958.
 - Real games show a picture. Every game tried stayed black: an NMI or IRQ gave
   the program the wrong register width back, sound timers ran at the wrong
   speed or never fired, and the "joypad busy" bit of $4212 never came on.

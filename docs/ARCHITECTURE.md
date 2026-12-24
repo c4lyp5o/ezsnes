@@ -157,8 +157,8 @@ the back one to the front one, the order in which the hardware fetches them.
 The SPC700 core (`src/spc700.rs`) is bus-agnostic like the 65816: it executes
 one instruction per step, and the APU (`src/apu.rs`) is its 64K bus — RAM,
 I/O ports $F0-$FF, timers 0-2, the DSP register file and the IPL boot ROM.
-The machine clocks the SPC700 from the 65816's cycle count at the real
-1024:3579 ratio, so boot-ROM handshakes work without special cases. The
+The machine clocks the SPC700 from the 65816's cycle count (`APU_CLOCK`), at
+the ratio that gives 32,040 samples a second at 60.0988 frames a second. The
 budget is a signed balance so whole-instruction overshoot is repaid on the
 next call rather than lost.
 
@@ -176,7 +176,18 @@ and run again later (`Apu::run_cycles`).
 The S-DSP (`src/dsp.rs`) is a port of the ares DSP: the 32-tick-per-sample
 schedule, 12-sample voice buffer, BRR IIR filters, Gaussian interpolation,
 ADSR/GAIN envelope counters, noise LFSR, and the echo/FIR loop. One sample is
-produced per 32 SPC700 cycles (32,040 Hz) and queued for `--wav`.
+produced per 32 SPC700 cycles (32,040 Hz) and queued. The DSP works a whole
+sample at a time, but is first brought up to the current tick whenever the
+SPC700 uses $F3 (`Apu::sync_dsp`), so a register change counts from its own
+cycle. Its writes to plain RAM are not synchronised that way.
+
+A DMA can end well inside the next frame. `line_cycles` carries that time
+over; the sound chip has already had it, so dropping it speeds the music up.
+
+`ui::audio::Stream` turns the 32,040 Hz into the sound card's rate with a
+32-tap windowed sinc. It steers the playing speed by how full its queue is,
+hardly at all near the right level so the pitch does not waver, and fully when
+the game really runs slower or faster.
 
 ## Save states
 

@@ -1,9 +1,8 @@
 //! The SNES Audio Processing Unit: the SPC700's 64K memory space, its I/O
 //! ports ($F0-$FF), the three timers, the DSP register file and the boot ROM.
 //!
-//! Sound generation (voices, BRR samples, echo) is not implemented yet; the
-//! DSP register file and the end-of-sample status flags are, so music drivers
-//! that poll DSP registers run without hanging.
+//! The sound itself is made in [`crate::dsp`], which is brought up to the
+//! current cycle whenever the SPC700 uses its registers.
 
 use crate::dsp::Dsp;
 use crate::spc700::{Spc, SpcBus};
@@ -58,6 +57,8 @@ pub struct Apu {
     /// run touched a port after that. Only used within `run_cycles`.
     limit: u64,
     late: bool,
+    /// The bus cycle up to which `dsp_accum` counts.
+    counted: u64,
 }
 
 impl Default for Apu {
@@ -87,6 +88,7 @@ impl Apu {
             spc_pending: 0,
             limit: u64::MAX,
             late: false,
+            counted: 0,
         };
         apu.reset();
         apu
@@ -105,6 +107,7 @@ impl Apu {
         self.apu_to_cpu = [0; 4];
         self.aux = [0xFF; 2];
         self.bus_cycles = 0;
+        self.counted = 0;
         self.cycles = 0;
         self.dsp_accum = 0;
         self.spc_pending = 0;
@@ -161,6 +164,7 @@ impl Apu {
             self.cycles += n;
             self.clock_timers(n);
             self.dsp_accum += n;
+            self.counted = self.bus_cycles;
             while self.dsp_accum >= 32 {
                 self.dsp_accum -= 32;
                 self.dsp.sample(&mut self.ram);
@@ -206,11 +210,22 @@ impl Apu {
         self.dsp.samples.clear();
     }
 
-    fn dsp_read(&self, addr: u8) -> u8 {
-        self.dsp.read(addr)
+    /// Bring the DSP up to this very cycle of the current instruction.
+    pub fn sync_dsp(&mut self) {
+        let now = self.dsp_accum + (self.bus_cycles - self.counted);
+        self.dsp.run_to(&mut self.ram, now as u32);
     }
-    fn dsp_write(&mut self, addr: u8, value: u8) {
-        self.dsp.write(addr, value);
+
+    /// An instruction that uses the DSP's register can go on to a port, up to
+    /// two cycles later. Then it may have to be undone, which the DSP cannot:
+    /// true if there is no time for that, and it has to wait.
+    fn dsp_waits(&mut self) -> bool {
+        let waits = self.bus_cycles + 2 > self.limit;
+        self.late |= waits;
+        if !waits {
+            self.sync_dsp();
+        }
+        waits
     }
 }
 
@@ -224,7 +239,10 @@ impl SpcBus for Apu {
         }
         match addr {
             0x00F2 => self.dsp_addr,
-            0x00F3 => self.dsp_read(self.dsp_addr),
+            0x00F3 => {
+                self.dsp_waits();
+                self.dsp.read(self.dsp_addr)
+            }
             0x00F4..=0x00F7 => {
                 self.late |= self.bus_cycles > self.limit;
                 self.cpu_to_apu[(addr - 0x00F4) as usize]
@@ -278,7 +296,13 @@ impl SpcBus for Apu {
                 }
             }
             0x00F2 => self.dsp_addr = value,
-            0x00F3 => self.dsp_write(self.dsp_addr, value),
+            // $80-$FF only mirror the registers for reading.
+            0x00F3 if self.dsp_addr & 0x80 != 0 => {}
+            0x00F3 => {
+                if !self.dsp_waits() {
+                    self.dsp.write(self.dsp_addr, value);
+                }
+            }
             0x00F4..=0x00F7 => self.apu_to_cpu[(addr - 0x00F4) as usize] = value,
             0x00F8 | 0x00F9 => self.aux[(addr - 0x00F8) as usize] = value,
             0x00FA..=0x00FC => {
@@ -361,6 +385,8 @@ impl Apu {
         self.cycles = r.u64()?;
         self.dsp_accum = r.u64()?;
         self.spc_pending = r.u64()? as i64;
+        self.counted = self.bus_cycles;
+        self.dsp.ticks = self.dsp_accum as u32;
         Ok(())
     }
 }
@@ -439,5 +465,29 @@ mod tests {
         assert_eq!((apu.timer_out[0], apu.apu_to_cpu[2]), (3, 0));
         apu.run_cycles(2);
         assert_eq!((apu.timer_out[0], apu.apu_to_cpu[2]), (0, 3));
+    }
+
+    #[test]
+    fn the_dsp_is_up_to_date_when_it_is_used() {
+        let mut apu = Apu::new();
+        apu.run_cycles(4000);
+        apu.sync_dsp();
+        let ticks = apu.dsp.ticks;
+        apu.write(0xF2, 0x0C);
+        apu.write(0xF3, 0x55);
+        assert_eq!(apu.dsp.ticks, ticks + 2, "up to the cycle of the write");
+        assert_eq!(apu.read(0xF3), 0x55);
+        assert_eq!(apu.dsp.ticks, ticks + 3);
+        // The upper half only reads.
+        apu.write(0xF2, 0x8C);
+        apu.write(0xF3, 0x11);
+        assert_eq!(apu.read(0xF3), 0x55);
+        // Too close to the end of the budget: later, and nothing happens yet.
+        apu.write(0xF2, 0x0C);
+        apu.limit = apu.bus_cycles + 2;
+        let ticks = apu.dsp.ticks;
+        apu.write(0xF3, 0x22);
+        assert!(apu.late && apu.dsp.ticks == ticks);
+        assert_eq!(apu.dsp.read(0x0C), 0x55);
     }
 }

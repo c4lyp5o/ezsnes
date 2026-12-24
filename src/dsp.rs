@@ -125,6 +125,9 @@ pub struct Dsp {
     mainvol: MainVol,
     counter: u16,
     sample_clock: bool,
+    /// Ticks of the current sample done. Not in save states: between frames
+    /// it follows from the SPC700's clock.
+    pub ticks: u32,
     gaussian: [i16; 512],
     /// Interleaved stereo samples, drained by the frontend.
     pub samples: Vec<i16>,
@@ -149,6 +152,7 @@ impl Dsp {
             mainvol: MainVol::new(),
             counter: 0,
             sample_clock: true,
+            ticks: 0,
             gaussian: [0; 512],
             samples: Vec::new(),
         };
@@ -230,7 +234,7 @@ impl Dsp {
             0x7C => {
                 // ENDX: always cleared on write.
                 for n in 0..8 {
-                    self.voice[n].end = false;
+                    self.voice[n]._end = false;
                 }
                 self.registers[0x7C] = 0;
             }
@@ -293,164 +297,190 @@ impl Dsp {
         (self.counter as u32 + OFFSET[r] as u32).is_multiple_of(RATE[r] as u32)
     }
 
-    /// Advance one DSP sample (32 SPC700 cycles' worth of work) and push the
-    /// stereo result onto `samples`.
-    pub fn sample(&mut self, apuram: &mut [u8; 0x10000]) {
-        self.voice5(0);
-        self.voice2(apuram, 1);
-        self.tick();
-
-        self.voice6(0);
-        self.voice3(apuram, 1);
-        self.tick();
-
-        self.voice7(0);
-        self.voice4(apuram, 1);
-        self.voice1(3);
-        self.tick();
-
-        self.voice8(0);
-        self.voice5(1);
-        self.voice2(apuram, 2);
-        self.tick();
-
-        self.voice9(0);
-        self.voice6(1);
-        self.voice3(apuram, 2);
-        self.tick();
-
-        self.voice7(1);
-        self.voice4(apuram, 2);
-        self.voice1(4);
-        self.tick();
-
-        self.voice8(1);
-        self.voice5(2);
-        self.voice2(apuram, 3);
-        self.tick();
-
-        self.voice9(1);
-        self.voice6(2);
-        self.voice3(apuram, 3);
-        self.tick();
-
-        self.voice7(2);
-        self.voice4(apuram, 3);
-        self.voice1(5);
-        self.tick();
-
-        self.voice8(2);
-        self.voice5(3);
-        self.voice2(apuram, 4);
-        self.tick();
-
-        self.voice9(2);
-        self.voice6(3);
-        self.voice3(apuram, 4);
-        self.tick();
-
-        self.voice7(3);
-        self.voice4(apuram, 4);
-        self.voice1(6);
-        self.tick();
-
-        self.voice8(3);
-        self.voice5(4);
-        self.voice2(apuram, 5);
-        self.tick();
-
-        self.voice9(3);
-        self.voice6(4);
-        self.voice3(apuram, 5);
-        self.tick();
-
-        self.voice7(4);
-        self.voice4(apuram, 5);
-        self.voice1(7);
-        self.tick();
-
-        self.voice8(4);
-        self.voice5(5);
-        self.voice2(apuram, 6);
-        self.tick();
-
-        self.voice9(4);
-        self.voice6(5);
-        self.voice3(apuram, 6);
-        self.tick();
-
-        self.voice1(0);
-        self.voice7(5);
-        self.voice4(apuram, 6);
-        self.tick();
-
-        self.voice8(5);
-        self.voice5(6);
-        self.voice2(apuram, 7);
-        self.tick();
-
-        self.voice9(5);
-        self.voice6(6);
-        self.voice3(apuram, 7);
-        self.tick();
-
-        self.voice1(1);
-        self.voice7(6);
-        self.voice4(apuram, 7);
-        self.tick();
-
-        self.voice8(6);
-        self.voice5(7);
-        self.voice2(apuram, 0);
-        self.tick();
-
-        self.voice3a(0);
-        self.voice9(6);
-        self.voice6(7);
-        self.echo22(apuram);
-        self.tick();
-
-        self.voice7(7);
-        self.echo23(apuram);
-        self.tick();
-
-        self.voice8(7);
-        self.echo24();
-        self.tick();
-
-        self.voice3b(apuram, 0);
-        self.voice9(7);
-        self.echo25();
-        self.tick();
-
-        self.echo26();
-        self.tick();
-
-        self.misc27();
-        self.echo27();
-        self.tick();
-
-        self.misc28();
-        self.echo28();
-        self.tick();
-
-        self.misc29();
-        self.echo29(apuram);
-        self.tick();
-
-        self.misc30();
-        self.voice3c(0);
-        self.echo30(apuram);
-        self.tick();
-
-        self.voice4(apuram, 0);
-        self.voice1(2);
-        self.tick();
+    /// Work through the current sample up to tick `to` of its 32. A sample is
+    /// ready at tick 27; past 32, the next one starts.
+    ///
+    /// The SPC700 runs whole instructions ahead of this, so [`crate::apu`]
+    /// calls it before each register access: a change must count from its own
+    /// tick on, or voices started together drift apart.
+    pub fn run_to(&mut self, apuram: &mut [u8; 0x10000], to: u32) {
+        while self.ticks < to {
+            self.tick(apuram, self.ticks % 32);
+            self.ticks += 1;
+        }
     }
 
-    /// One DSP clock slice (24 SPC700 cycles). The samples are pushed at
-    /// echo27, so nothing else is needed here.
-    fn tick(&mut self) {}
+    /// Finish the current sample.
+    pub fn sample(&mut self, apuram: &mut [u8; 0x10000]) {
+        if self.ticks == 0 {
+            // Nearly always. Spelled out, each tick compiles to its own work.
+            macro_rules! ticks {
+                ($($t:literal)*) => { $(self.tick(apuram, $t);)* };
+            }
+            ticks!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+        } else {
+            self.run_to(apuram, 32);
+            self.ticks -= 32;
+        }
+    }
+
+    /// One tick, an SPC700 cycle long.
+    #[inline(always)]
+    fn tick(&mut self, apuram: &mut [u8; 0x10000], t: u32) {
+        match t {
+            0 => {
+                self.voice5(0);
+                self.voice2(apuram, 1);
+            }
+            1 => {
+                self.voice6(0);
+                self.voice3(apuram, 1);
+            }
+            2 => {
+                self.voice7(0);
+                self.voice4(apuram, 1);
+                self.voice1(3);
+            }
+            3 => {
+                self.voice8(0);
+                self.voice5(1);
+                self.voice2(apuram, 2);
+            }
+            4 => {
+                self.voice9(0);
+                self.voice6(1);
+                self.voice3(apuram, 2);
+            }
+            5 => {
+                self.voice7(1);
+                self.voice4(apuram, 2);
+                self.voice1(4);
+            }
+            6 => {
+                self.voice8(1);
+                self.voice5(2);
+                self.voice2(apuram, 3);
+            }
+            7 => {
+                self.voice9(1);
+                self.voice6(2);
+                self.voice3(apuram, 3);
+            }
+            8 => {
+                self.voice7(2);
+                self.voice4(apuram, 3);
+                self.voice1(5);
+            }
+            9 => {
+                self.voice8(2);
+                self.voice5(3);
+                self.voice2(apuram, 4);
+            }
+            10 => {
+                self.voice9(2);
+                self.voice6(3);
+                self.voice3(apuram, 4);
+            }
+            11 => {
+                self.voice7(3);
+                self.voice4(apuram, 4);
+                self.voice1(6);
+            }
+            12 => {
+                self.voice8(3);
+                self.voice5(4);
+                self.voice2(apuram, 5);
+            }
+            13 => {
+                self.voice9(3);
+                self.voice6(4);
+                self.voice3(apuram, 5);
+            }
+            14 => {
+                self.voice7(4);
+                self.voice4(apuram, 5);
+                self.voice1(7);
+            }
+            15 => {
+                self.voice8(4);
+                self.voice5(5);
+                self.voice2(apuram, 6);
+            }
+            16 => {
+                self.voice9(4);
+                self.voice6(5);
+                self.voice3(apuram, 6);
+            }
+            17 => {
+                self.voice1(0);
+                self.voice7(5);
+                self.voice4(apuram, 6);
+            }
+            18 => {
+                self.voice8(5);
+                self.voice5(6);
+                self.voice2(apuram, 7);
+            }
+            19 => {
+                self.voice9(5);
+                self.voice6(6);
+                self.voice3(apuram, 7);
+            }
+            20 => {
+                self.voice1(1);
+                self.voice7(6);
+                self.voice4(apuram, 7);
+            }
+            21 => {
+                self.voice8(6);
+                self.voice5(7);
+                self.voice2(apuram, 0);
+            }
+            22 => {
+                self.voice3a(0);
+                self.voice9(6);
+                self.voice6(7);
+                self.echo22(apuram);
+            }
+            23 => {
+                self.voice7(7);
+                self.echo23(apuram);
+            }
+            24 => {
+                self.voice8(7);
+                self.echo24();
+            }
+            25 => {
+                self.voice3b(apuram, 0);
+                self.voice9(7);
+                self.echo25();
+            }
+            26 => {
+                self.echo26();
+            }
+            27 => {
+                self.misc27();
+                self.echo27();
+            }
+            28 => {
+                self.misc28();
+                self.echo28();
+            }
+            29 => {
+                self.misc29();
+                self.echo29(apuram);
+            }
+            30 => {
+                self.misc30();
+                self.voice3c(0);
+                self.echo30(apuram);
+            }
+            _ => {
+                self.voice4(apuram, 0);
+                self.voice1(2);
+            }
+        }
+    }
 
     // ------------------------------------------------------------------
     // Voice pipeline
@@ -465,7 +495,7 @@ impl Dsp {
     }
 
     fn voice1(&mut self, v: usize) {
-        self.brr._address = ((self.brr._bank as u16) << 8) + ((self.brr._source as u16) << 2);
+        self.brr._address = ((self.brr._bank as u16) << 8).wrapping_add((self.brr._source as u16) << 2);
         self.brr._source = self.voice[v].source;
     }
 
@@ -793,9 +823,9 @@ impl Dsp {
 
     fn echo_output(&self, channel: usize) -> i16 {
         let main_out =
-            (self.mainvol.output[channel] * self.mainvol.volume[channel] as i32) >> 7;
-        let echo_out = (self.echo.input[channel] * self.echo.volume[channel] as i32) >> 7;
-        clamp16(main_out + echo_out) as i16
+            ((self.mainvol.output[channel] * self.mainvol.volume[channel] as i32) >> 7) as i16;
+        let echo_out = ((self.echo.input[channel] * self.echo.volume[channel] as i32) >> 7) as i16;
+        clamp16(main_out as i32 + echo_out as i32) as i16
     }
 
     fn echo_read(&mut self, apuram: &[u8; 0x10000], channel: usize) {
@@ -819,7 +849,7 @@ impl Dsp {
 
     fn echo22(&mut self, apuram: &[u8; 0x10000]) {
         self.echo._history_offset = (self.echo._history_offset + 1) & 7;
-        self.echo._address = ((self.echo._page as u16) << 8) + self.echo._offset;
+        self.echo._address = ((self.echo._page as u16) << 8).wrapping_add(self.echo._offset);
         self.echo_read(apuram, 0);
 
         let l = self.calculate_fir(0, 0);
@@ -1161,7 +1191,7 @@ mod tests {
         d.write(0x03, 0x10); // pitch high -> 0x1000 = 1.0
         d.write(0x0C, 0x7F); // MVOLL
         d.write(0x1C, 0x7F); // MVOLR
-        d.write(0x6C, 0x00); // FLG: no mute, no reset
+        d.write(0x6C, 0x20); // FLG: no mute, no reset, no echo over the RAM above
         d.write(0x4C, 0x01); // KON voice 0
         (d, ram)
     }
@@ -1188,5 +1218,54 @@ mod tests {
             d.sample(&mut ram);
         }
         assert!(d.samples.iter().all(|&s| s == 0), "muted output is silence");
+    }
+
+    #[test]
+    fn a_register_counts_from_its_own_tick() {
+        let (mut d, mut ram) = build_dsp();
+        ram[0x0003] = 0x02; // Loop.
+        (0..200).for_each(|_| d.sample(&mut ram));
+        // The left side of a sample is mixed at tick 26, the right at 27.
+        d.run_to(&mut ram, 27);
+        assert_eq!(d.samples.len(), 400);
+        d.write(0x0C, 0);
+        d.write(0x1C, 0);
+        d.sample(&mut ram);
+        let [.., left, right] = d.samples[..] else { panic!() };
+        assert!(left != 0 && right == 0, "{left} {right}");
+        assert_eq!(d.samples.len(), 402);
+        // In pieces or whole, a sample is the same.
+        let ((mut a, mut ram_a), (mut b, mut ram_b)) = (build_dsp(), build_dsp());
+        for n in 0..200 {
+            a.sample(&mut ram_a);
+            b.run_to(&mut ram_b, n % 40);
+            b.sample(&mut ram_b);
+        }
+        assert!(a.samples[..390] == b.samples[..390]);
+    }
+
+    #[test]
+    fn writing_endx_clears_it() {
+        let (mut d, mut ram) = build_dsp();
+        ram[0x0003] = 0x03; // Loop to a block without an end.
+        (0..200).for_each(|_| d.sample(&mut ram));
+        assert_eq!(d.read(0x7C), 1);
+        d.write(0x7C, 0xFF);
+        d.sample(&mut ram);
+        assert_eq!(d.read(0x7C), 0);
+    }
+
+    #[test]
+    fn the_loudest_volumes_wrap_like_the_chip() {
+        let mut d = Dsp::new();
+        (d.mainvol.output[0], d.mainvol.volume[0]) = (-32768, -128);
+        assert_eq!(d.echo_output(0), -32768);
+        (d.echo.input[1], d.echo.volume[1]) = (-32768, -128);
+        assert_eq!(d.echo_output(1), -32768);
+        // Addresses past the end of memory start over.
+        let mut ram = Box::new([0u8; 0x10000]);
+        (d.echo.page, d.echo.delay, d.brr.bank) = (0xFF, 15, 0xFF);
+        (0..8).for_each(|n| d.voice[n].source = 0xFF);
+        (0..200).for_each(|_| d.sample(&mut ram));
     }
 }
