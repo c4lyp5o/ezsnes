@@ -3,6 +3,7 @@
 /build
 /app/build
 /app/src/main/jniLibs
+/app/src/main/assets
 /local.properties
 # The release signing key and its passwords never go in the tree.
 /keystore.properties

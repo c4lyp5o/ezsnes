@@ -307,16 +307,18 @@ new reason:
    (cd android && cargo update -p ezsnes -p ezsnes-android --offline)
    ```
 
-2. In `CHANGELOG.md`, move what is under `## [Unreleased]` to a new
+2. If a dependency changed since the last release, write its licence texts
+   anew: `python3 tools/crate_notices.py`.
+3. In `CHANGELOG.md`, move what is under `## [Unreleased]` to a new
    `## [X.Y.Z] - YYYY-MM-DD` section. It becomes the release notes.
-3. Build every platform without publishing: run the **release** workflow by
+4. Build every platform without publishing: run the **release** workflow by
    hand from the Actions tab, or:
 
    ```sh
    gh workflow run release.yml --ref master
    ```
 
-4. When it passes, tag and push:
+5. When it passes, tag and push:
 
    ```sh
    git tag vX.Y.Z

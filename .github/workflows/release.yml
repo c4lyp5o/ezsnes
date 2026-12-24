@@ -22,7 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Not "latest": a newer one would leave older Linux systems out.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             name: linux-x86_64
             archive: tar.gz
@@ -58,7 +59,7 @@ jobs:
           mkdir "$name"
           bin="target/${{ matrix.target }}/release/ezsnes"
           [ -f "$bin.exe" ] && bin="$bin.exe"
-          cp "$bin" README.md CHANGELOG.md LICENSE THIRD_PARTY.md "$name/"
+          cp "$bin" README.md DEVELOPER.md CHANGELOG.md LICENSE THIRD_PARTY.md THIRD_PARTY_CRATES.txt "$name/"
           if [ "${{ matrix.archive }}" = zip ]; then
             7z a "$name.zip" "$name" > /dev/null
           else
@@ -70,9 +71,10 @@ jobs:
           path: ezsnes-*.${{ matrix.archive }}
 
   # Both Macs in one job: GitHub's Mac runners are scarce, so a release
-  # waits for one of them, not two.
+  # waits for one of them, not two. The Intel pool has had runners free when
+  # the Arm pool had none; Apple's toolchain builds Arm from Intel.
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -91,7 +93,7 @@ jobs:
             name="ezsnes-${tag}-macos-${pair##*:}"
             cargo build --release --features window --target "$target"
             mkdir "$name"
-            cp "target/$target/release/ezsnes" README.md CHANGELOG.md LICENSE THIRD_PARTY.md "$name/"
+            cp "target/$target/release/ezsnes" README.md DEVELOPER.md CHANGELOG.md LICENSE THIRD_PARTY.md THIRD_PARTY_CRATES.txt "$name/"
             tar czf "$name.tar.gz" "$name"
           done
       - uses: actions/upload-artifact@v4

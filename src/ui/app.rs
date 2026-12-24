@@ -289,6 +289,7 @@ impl App {
     }
     /// The list changed: use it, keep it and show it.
     fn cheats_changed(&mut self) {
+        self.message.clear(); // "Not a code" has been put right.
         if let (Some(m), Some(path)) = (&mut self.machine, &self.rom_path) {
             m.set_cheats(&self.cheats.codes());
             if let Err(e) = write(&sidecar(path, m, "cheats"), self.cheats.to_text().as_bytes()) {
@@ -1036,6 +1037,7 @@ mod tests {
         app.key(UiKey::Back);
         app.key(UiKey::Enter);
         assert_eq!(app.cheat_menu.items[0], "[x] all of i");
+        assert_eq!(app.message, "");
         frame(&mut app);
         assert_eq!(app.machine.as_ref().unwrap().wram[0x123], 0x45);
         app.draw(&mut Framebuffer::new(W, H));

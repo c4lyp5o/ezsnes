@@ -711,6 +711,7 @@ impl App {
 
     /// The list changed: use it, keep it and show it.
     fn cheats_changed(&mut self) {
+        self.toast = None; // "Not a code" has been put right.
         if let (Some(m), Some(rom)) = (&mut self.machine, &self.settings.rom) {
             m.set_cheats(&self.cheats.codes());
             if let Err(e) = write_file(&self.store.cheats(rom), self.cheats.to_text().as_bytes()) {
@@ -1107,8 +1108,10 @@ mod tests {
         // A mistyped code comes back to be put right.
         app.typed_cheat(Some(("7E01234".into(), "Lives".into())));
         assert_eq!(app.take_requests(), [ask("7E01234", "Lives")]);
+        assert!(app.toast.is_some());
         app.typed_cheat(Some(("7E012345".into(), "Lives".into())));
         assert_eq!(app.cheat_menu.items[0], "[x] Lives");
+        assert!(app.toast.is_none());
         app.machine.as_mut().unwrap().run_frame();
         assert_eq!(app.machine.as_ref().unwrap().wram[0x123], 0x45);
         // Cancelling changes nothing, and Back leaves.

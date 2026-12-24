@@ -22,13 +22,14 @@ ezsnes does not come with any.
 - **Picture filters.** Sharp pixels, smoothed pixel art (Scale2x, xBR), AMD
   FSR 1, an old TV (CRT) or a composite cable (NTSC).
 - **Keyboard, mouse, gamepad or touch.** Xbox, PlayStation, Switch Pro and
-  8BitDo pads work without setup.
+  8BitDo pads work without setup (not on macOS yet).
 
 ## Quick start
 
 ### What you need
 
-- A computer with Windows 10 or 11, Linux, or macOS 11 or newer; or an
+- A computer with Windows 10 or 11, Linux from 2022 or newer (such as Ubuntu
+  22.04 or Debian 12), or macOS 11 or newer; or an
   Android phone with Android 8.0 or newer.
 - A game: a ROM file (`.sfc` or `.smc`, or a `.zip` with one inside) of a game
   you own.
@@ -86,7 +87,7 @@ tar xzf $NAME.tar.gz
 ```
 
 You should see `ezsnes-v….tar.gz: OK`, then the ezsnes window. On macOS, ezsnes
-plays without sound for now.
+has no sound and takes no gamepads for now.
 
 #### Android
 
@@ -264,4 +265,5 @@ accurate ezsnes is.
 
 MIT. See [LICENSE](LICENSE). Parts are ports of ares code, and the FSR 1 and
 xBR filters are ports of MIT-licensed code; their notices are in
-[THIRD_PARTY.md](THIRD_PARTY.md).
+[THIRD_PARTY.md](THIRD_PARTY.md), and those of the Rust libraries inside in
+[THIRD_PARTY_CRATES.txt](THIRD_PARTY_CRATES.txt).

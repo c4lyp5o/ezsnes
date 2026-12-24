@@ -1,7 +1,7 @@
 //! Host output surface for the UI.
 //!
 //! `Framebuffer` is the flat `0x00RRGGBB` surface the UI is drawn into and the
-//! window is blitted from. The NES PPU renders into `frame_rgb` (RGB8 bytes);
+//! window is blitted from. The PPU renders into `frame_rgb` (RGB8 bytes);
 //! `from_rgb8` converts one into this surface for the window and for PNG.
 
 pub type Rgb = u32;

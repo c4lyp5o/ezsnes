@@ -71,4 +71,10 @@ val cargoNdk = tasks.register<Exec>("cargoNdk") {
         "build", "--release",
     )
 }
-tasks.named("preBuild") { dependsOn(cargoNdk) }
+
+// The licences of what is inside go with it, in the APK's assets.
+val notices = tasks.register<Copy>("notices") {
+    from(rootProject.files("../LICENSE", "../THIRD_PARTY.md", "../THIRD_PARTY_CRATES.txt"))
+    into("src/main/assets")
+}
+tasks.named("preBuild") { dependsOn(cargoNdk, notices) }
