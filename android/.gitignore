@@ -1,0 +1,10 @@
+/target
+/.gradle
+/build
+/app/build
+/app/src/main/jniLibs
+/local.properties
+# The release signing key and its passwords never go in the tree.
+/keystore.properties
+*.jks
+*.keystore

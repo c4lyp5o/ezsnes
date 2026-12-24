@@ -1,0 +1,56 @@
+[package]
+name = "ezsnes"
+version = "0.1.0"
+edition = "2024"
+description = "A Super Nintendo Entertainment System emulator written from scratch to learn the hardware. Single binary, software PPU, built to run well on slow PCs."
+license = "MIT"
+publish = false
+
+# Single crate, one binary. Modules per hardware block, no workspace.
+
+[lib]
+name = "ezsnes"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ezsnes"
+path = "src/main.rs"
+
+[dependencies]
+png = "0.18"
+
+# The default build is headless and has no GUI dependencies. `--features window`
+# adds a nearest-neighbour minifb presenter and the self-drawn front end.
+[dependencies.minifb]
+version = "0.29"
+optional = true
+
+[target.'cfg(windows)'.dependencies.cpal]
+version = "0.18"
+optional = true
+default-features = false
+
+# Sound on Android (the `android/` app turns this on).
+[target.'cfg(target_os = "android")'.dependencies.cpal]
+version = "0.18"
+optional = true
+default-features = false
+
+[features]
+default = []
+android = ["dep:cpal"]
+window = ["dep:minifb", "dep:cpal"]
+
+# Speed profile for potato PCs: whole-program optimisation, one codegen unit,
+# no unwind tables, no debug symbols. Built for a mobile-class CPU, not this
+# machine (no `target-cpu=native`), so the binary runs everywhere.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+
+[profile.dev]
+opt-level = 1

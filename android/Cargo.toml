@@ -1,0 +1,32 @@
+[package]
+name = "ezsnes-android"
+version = "0.1.0"
+edition = "2024"
+description = "Android front end for ezsnes: touch controls, gamepads, the system file picker."
+license = "MIT"
+publish = false
+
+# Its own workspace: the desktop crate's builds, tests and CI never see this.
+[workspace]
+
+[lib]
+name = "ezsnes_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+ezsnes = { path = "..", features = ["android"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = "0.9"
+jni = "0.21"
+log = "0.4"
+android_logger = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

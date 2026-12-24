@@ -1,0 +1,8 @@
+/target
+/target-prof
+/target-pgo
+*.nes
+*.state
+/screens
+*.sfc
+*.smc
