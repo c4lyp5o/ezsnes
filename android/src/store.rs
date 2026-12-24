@@ -32,6 +32,11 @@ impl Store {
         self.named("saves", rom, "sav")
     }
 
+    /// The cheat codes.
+    pub fn cheats(&self, rom: &Path) -> PathBuf {
+        self.named("cheats", rom, "txt")
+    }
+
     /// The save-state slot.
     pub fn state(&self, rom: &Path) -> PathBuf {
         self.named("states", rom, "state")

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ezsnes::cartridge::Cartridge;
+use ezsnes::cheat::{Cheats, Choice};
 use ezsnes::frame::{HEIGHT as SNES_H, WIDTH as SNES_W};
 use ezsnes::machine::{Button, Machine};
 use ezsnes::pace::{SNES_FPS, Pacer, next_speed, speed_label};
@@ -60,9 +61,11 @@ pub enum Picked {
 }
 
 /// Something only the platform can do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     OpenPicker,
+    /// Ask for a cheat code and its name, starting from these.
+    AskCheat { code: String, name: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,14 +75,18 @@ enum Screen {
     Menu,
     /// The system file picker is open.
     Picking,
+    Cheats,
+    /// The dialog that asks for a cheat is open.
+    Typing,
 }
 
 /// Pause-menu items, in order.
-const MENU: [&str; 9] = [
+const MENU: [&str; 10] = [
     "Resume",
     "Save state",
     "Load state",
     "Speed",
+    "Cheats",
     "Change game",
     "Reset game",
     "Filter",
@@ -109,6 +116,8 @@ pub struct App {
     /// Where Back from the library or the picker goes.
     came_from: Screen,
     menu: Menu,
+    cheats: Cheats,
+    cheat_menu: Menu,
     library: Menu,
     library_roms: Vec<PathBuf>,
     layout: Layout,
@@ -177,6 +186,8 @@ impl App {
             screen: Screen::Library,
             came_from: Screen::Library,
             menu: Menu::new("Paused", Vec::new()),
+            cheats: Cheats::default(),
+            cheat_menu: Menu::new("Cheats", Vec::new()),
             library: Menu::new("Games", Vec::new()),
             library_roms: Vec::new(),
             layout: Layout::new(cw, ch),
@@ -234,6 +245,10 @@ impl App {
     /// Sound produced since the last call.
     pub fn take_samples(&mut self) -> Vec<i16> {
         std::mem::take(&mut self.samples)
+    }
+
+    pub fn waiting_for_cheat(&self) -> bool {
+        self.screen == Screen::Typing
     }
 
     pub fn waiting_for_picker(&self) -> bool {
@@ -296,6 +311,10 @@ impl App {
             self.toast(format!("Save RAM not loaded: {e}"));
         }
         let mut m = Machine::new(cart);
+        self.cheats = std::fs::read(self.store.cheats(rom))
+            .map(|text| Cheats::from_text(&String::from_utf8_lossy(&text)))
+            .unwrap_or_default();
+        m.set_cheats(&self.cheats.codes());
         m.reset();
         let place = self.store.resume(rom);
         // Save RAM newer than the place kept: the app was killed since. Going
@@ -431,8 +450,8 @@ impl App {
         }
         match self.screen {
             Screen::Playing => self.touch_game(t),
-            Screen::Menu | Screen::Library => self.touch_menu(t),
-            Screen::Picking => {}
+            Screen::Menu | Screen::Library | Screen::Cheats => self.touch_menu(t),
+            Screen::Picking | Screen::Typing => {}
         }
     }
 
@@ -468,7 +487,11 @@ impl App {
     }
 
     fn touch_menu(&mut self, t: Touch) {
-        let menu = if self.screen == Screen::Menu { &mut self.menu } else { &mut self.library };
+        let menu = match self.screen {
+            Screen::Menu => &mut self.menu,
+            Screen::Cheats => &mut self.cheat_menu,
+            _ => &mut self.library,
+        };
         let row = draw::line_height(2) as f32;
         let event = match t {
             Touch::Down { id, x, y } => {
@@ -577,7 +600,12 @@ impl App {
                 self.menu_event(e);
                 true
             }
-            Screen::Playing | Screen::Picking => true,
+            Screen::Cheats => {
+                let e = self.cheat_menu.key(ui);
+                self.menu_event(e);
+                true
+            }
+            Screen::Playing | Screen::Picking | Screen::Typing => true,
         }
     }
 
@@ -624,6 +652,38 @@ impl App {
         }
     }
 
+    /// The dialog for a cheat closed: the code and the name, or nothing.
+    pub fn typed_cheat(&mut self, typed: Option<(String, String)>) {
+        self.show_cheats();
+        let Some((code, name)) = typed else { return };
+        match self.cheats.add(&code, &name) {
+            Ok(()) => self.cheats_changed(),
+            Err(e) => {
+                // Ask again, with what was typed.
+                self.toast(e);
+                self.screen = Screen::Typing;
+                self.requests.push(Request::AskCheat { code, name });
+            }
+        }
+    }
+
+    fn show_cheats(&mut self) {
+        self.cheat_menu.title = self.cheats.title().into();
+        self.cheat_menu.set_items(self.cheats.items());
+        self.screen = Screen::Cheats;
+    }
+
+    /// The list changed: use it, keep it and show it.
+    fn cheats_changed(&mut self) {
+        if let (Some(m), Some(rom)) = (&mut self.machine, &self.settings.rom) {
+            m.set_cheats(&self.cheats.codes());
+            if let Err(e) = write_file(&self.store.cheats(rom), self.cheats.to_text().as_bytes()) {
+                self.toast(format!("Cheats not saved: {e}"));
+            }
+        }
+        self.show_cheats();
+    }
+
     fn open_menu(&mut self) {
         self.touches.clear();
         self.keys = 0;
@@ -636,6 +696,21 @@ impl App {
         match (self.screen, e) {
             (Screen::Menu, Event::Cancel) => self.play(),
             (Screen::Menu, Event::Activate(i)) => self.menu_item(i),
+            (Screen::Cheats, Event::Cancel) => {
+                if self.cheats.back() {
+                    self.show_cheats();
+                } else {
+                    self.screen = Screen::Menu;
+                }
+            }
+            (Screen::Cheats, Event::Activate(i)) => match self.cheats.choose(i) {
+                Choice::Changed => self.cheats_changed(),
+                Choice::Add => {
+                    self.screen = Screen::Typing;
+                    self.requests.push(Request::AskCheat { code: String::new(), name: String::new() });
+                }
+                Choice::Nothing => self.show_cheats(),
+            },
             (Screen::Library, Event::Cancel) => {
                 if self.machine.is_some() {
                     self.screen = Screen::Menu;
@@ -697,6 +772,11 @@ impl App {
             Some("Speed") => {
                 self.set_speed(next_speed(self.speed));
                 self.refresh_menu();
+            }
+            Some("Cheats") => {
+                self.cheats.open();
+                self.cheat_menu.selected = 0;
+                self.show_cheats();
             }
             Some("How to play") => {
                 self.tips = true;
@@ -765,6 +845,13 @@ impl App {
                 let (cw, ch) = l.canvas;
                 draw::shade(&mut self.fb, 0, 0, cw, ch, color::BG, 170);
                 self.menu.draw(&mut self.fb, MENU.len(), 2, true);
+            }
+            Screen::Cheats | Screen::Typing => {
+                let (cw, ch) = l.canvas;
+                draw::shade(&mut self.fb, 0, 0, cw, ch, color::BG, 170);
+                let rows = (ch.saturating_sub(80) / draw::line_height(2)).clamp(3, 20);
+                self.cheat_menu.min_width = draw::text_width("Remove a code...", 2);
+                self.cheat_menu.draw(&mut self.fb, rows, 2, true);
             }
             Screen::Library => self.draw_library(),
             Screen::Picking => {
@@ -970,6 +1057,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn cheats_are_asked_for_used_and_kept() {
+        let (dir, rom, mut app) = battery_game("cheats");
+        app.open_menu();
+        app.menu_item(MENU.iter().position(|&m| m == "Cheats").unwrap());
+        app.draw();
+        app.key(Key::South, true);
+        let ask = |code: &str, name: &str| Request::AskCheat { code: code.into(), name: name.into() };
+        assert_eq!(app.take_requests(), [ask("", "")]);
+        assert!(app.waiting_for_cheat());
+        app.draw();
+        // A mistyped code comes back to be put right.
+        app.typed_cheat(Some(("7E01234".into(), "Lives".into())));
+        assert_eq!(app.take_requests(), [ask("7E01234", "Lives")]);
+        app.typed_cheat(Some(("7E012345".into(), "Lives".into())));
+        assert_eq!(app.cheat_menu.items[0], "[x] Lives");
+        app.machine.as_mut().unwrap().run_frame();
+        assert_eq!(app.machine.as_ref().unwrap().wram[0x123], 0x45);
+        // Cancelling changes nothing, and Back leaves.
+        app.typed_cheat(None);
+        assert_eq!(app.screen, Screen::Cheats);
+        app.key(Key::Back, true);
+        assert_eq!(app.screen, Screen::Menu);
+        // Still there after a reset, and in the next launch.
+        app.boot(&rom, false);
+        app.suspend();
+        let mut app = App::new(dir.clone(), (540, 1200));
+        assert_eq!(app.cheats.codes().len(), 1);
+        app.machine.as_mut().unwrap().wram[0x123] = 0;
+        app.machine.as_mut().unwrap().run_frame();
+        assert_eq!(app.machine.as_ref().unwrap().wram[0x123], 0x45);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Writes what the screen looks like to PPM files, for a look by eye:
     /// `EZSNES_PREVIEW_ROM=game.sfc EZSNES_PREVIEW_OUT=dir cargo test preview -- --ignored`.
     #[test]
@@ -1010,6 +1131,9 @@ mod tests {
             ppm(&mut app, "playing");
             app.open_menu();
             ppm(&mut app, "menu");
+            app.cheats = Cheats::from_text("7E0DBE63 Always 99 lives\n[ ] C222-D4DD\n");
+            app.show_cheats();
+            ppm(&mut app, "cheats");
             app.menu_item(MENU.iter().position(|&m| m == "Change game").unwrap());
             ppm(&mut app, "library");
             let _ = std::fs::remove_dir_all(dir);

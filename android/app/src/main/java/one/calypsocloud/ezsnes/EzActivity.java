@@ -1,5 +1,6 @@
 package one.calypsocloud.ezsnes;
 
+import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.content.Intent;
 import android.database.Cursor;
@@ -7,10 +8,13 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.InputType;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.window.OnBackInvokedDispatcher;
 
 import java.io.File;
@@ -23,9 +27,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The emulator runs in native code (Rust, libezsnes_android.so). This class
- * only adds what native code cannot do itself: full screen, and the system
- * file picker for choosing ROMs. Native code calls {@link #openRom()} and
- * polls {@link #takePicked()}, and polls {@link #takeBack()} for the Back
+ * only adds what native code cannot do itself: full screen, the system file
+ * picker for choosing ROMs, and a dialog to type or paste a cheat code into.
+ * Native code calls {@link #openRom()} or {@link #askCheat} and polls
+ * {@link #takePicked()} or {@link #takeCheat()}, and polls {@link #takeBack()} for the Back
  * button (Android 13 and newer no longer send it as a key event).
  */
 public class EzActivity extends NativeActivity {
@@ -35,6 +40,9 @@ public class EzActivity extends NativeActivity {
 
     /** The picker's answer: a path, "" when cancelled, "!reason" on failure. */
     private volatile String picked;
+
+    /** The cheat dialog's answer: "code\nname", or "" when cancelled. */
+    private volatile String cheat;
 
     /** Back presses not yet seen by native code. */
     private final AtomicInteger backs = new AtomicInteger();
@@ -104,6 +112,56 @@ public class EzActivity extends NativeActivity {
                 picked = "!no file picker on this device";
             }
         });
+    }
+
+    /** Called from native code: ask for a cheat code and a name for it. */
+    @SuppressWarnings("deprecation")
+    public void askCheat(String code, String name) {
+        runOnUiThread(() -> {
+            AlertDialog.Builder dialog = new AlertDialog.Builder(
+                    this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+            EditText codeField = field(dialog, "Code: 7E0DBE63 or DD62-6D61", code);
+            codeField.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            EditText nameField = field(dialog, "Name, if you like", name);
+            nameField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+            LinearLayout fields = new LinearLayout(dialog.getContext());
+            fields.setOrientation(LinearLayout.VERTICAL);
+            int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+            fields.setPadding(pad, pad / 2, pad, 0);
+            fields.addView(codeField);
+            fields.addView(nameField);
+            // Also when it comes back with a mistyped code: go on at its end.
+            codeField.setSelection(codeField.length());
+            codeField.requestFocus();
+            AlertDialog shown = dialog.setTitle("Add a cheat code")
+                    .setView(fields)
+                    .setPositiveButton("Add", (d, which) -> cheat = line(codeField) + "\n" + line(nameField))
+                    .setNegativeButton("Cancel", (d, which) -> cheat = "")
+                    .setOnCancelListener(d -> cheat = "")
+                    .create();
+            shown.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+            shown.show();
+        });
+    }
+
+    private static EditText field(AlertDialog.Builder dialog, String hint, String text) {
+        EditText field = new EditText(dialog.getContext());
+        field.setHint(hint);
+        field.setText(text);
+        field.setSingleLine();
+        return field;
+    }
+
+    private static String line(EditText field) {
+        return field.getText().toString().replace('\n', ' ');
+    }
+
+    /** Called from native code: the cheat dialog's answer once it has one, else null. */
+    public String takeCheat() {
+        String c = cheat;
+        cheat = null;
+        return c;
     }
 
     /** Called from native code: the picker's answer once it has one, else null. */

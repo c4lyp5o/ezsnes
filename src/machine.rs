@@ -10,6 +10,7 @@
 //! contention.
 
 use crate::cartridge::{Cartridge, Mapping};
+use crate::cheat::Code;
 use crate::cpu::{Bus, Cpu};
 use crate::apu::Apu;
 use crate::cx4::Cx4;
@@ -129,6 +130,10 @@ pub struct Machine {
     sdd1: Option<Box<Sdd1>>,
     /// A chip holds the CPU's IRQ line.
     chip_irq: bool,
+    /// Cheats on RAM, written before every frame.
+    cheats: Vec<Code>,
+    /// Where cheats changed the ROM, and what was there.
+    patched: Vec<(usize, u8)>,
     /// Step through waits one instruction at a time, to test the short cuts.
     #[cfg(test)]
     no_skips: bool,
@@ -271,9 +276,51 @@ impl Machine {
             dsp1,
             sdd1,
             chip_irq: false,
+            cheats: Vec::new(),
+            patched: Vec::new(),
             #[cfg(test)]
             no_skips: false,
         }
+    }
+
+    /// Use these cheats and no others. One on ROM changes the ROM until the
+    /// next call; one on RAM is written before every frame, so that the game
+    /// cannot change it for long. They are not part of a save state.
+    pub fn set_cheats(&mut self, codes: &[Code]) {
+        for (at, old) in self.patched.drain(..).rev() {
+            self.cart.rom[at] = old;
+        }
+        self.cheats.clear();
+        for &code in codes {
+            if self.cheat_ram(code.addr).is_some() {
+                self.cheats.push(code);
+            } else if let Some(at) = self.cart.rom_offset(code.addr) {
+                self.patched.push((at, self.cart.rom[at]));
+                self.cart.rom[at] = code.value;
+            }
+        }
+    }
+
+    /// The byte of work or save RAM behind `addr`.
+    fn cheat_ram(&mut self, addr: u32) -> Option<&mut u8> {
+        let (bank, off) = (addr >> 16 & 0xFF, addr & 0xFFFF);
+        if let 0x7E | 0x7F = bank {
+            return self.wram.get_mut((addr & 0x1_FFFF) as usize);
+        }
+        if bank & 0x40 == 0 && off < 0x2000 {
+            return self.wram.get_mut(off as usize);
+        }
+        if let Some(sa1) = &mut self.sa1 {
+            if bank & 0x40 == 0 && matches!(off, 0x3000..=0x37FF) {
+                return Some(sa1.iram_byte(off as usize));
+            }
+            if bank & 0xF0 == 0x40 && !self.cart.sram.is_empty() {
+                let at = (addr & 0xF_FFFF) as usize % self.cart.sram.len();
+                return self.cart.sram.get_mut(at);
+            }
+        }
+        let at = self.cart.sram_offset(addr)?;
+        self.cart.sram.get_mut(at)
     }
 
     /// Power up and reset: the CPU fetches its reset vector through this bus.
@@ -1114,6 +1161,12 @@ impl Machine {
         self.cycles_this_frame = self.line_cycles;
         self.scanline = 0;
         self.dot = 0;
+        for i in 0..self.cheats.len() {
+            let Code { addr, value } = self.cheats[i];
+            if let Some(byte) = self.cheat_ram(addr) {
+                *byte = value;
+            }
+        }
 
         // The CPU runs in bursts; after each burst we advance the scanline
         // clock by the cycles consumed. A scanline is 227 CPU cycles.
@@ -1792,6 +1845,57 @@ mod tests {
         assert_eq!(m.cpu.pc, 0x9000);
         m.run_frame();
         assert_eq!(m.wram[0x20], 0x5A);
+    }
+
+    /// The game counts $10 down and copies a ROM byte to $11, $12 and $13.
+    #[test]
+    fn cheats_hold_ram_and_change_rom_until_they_are_off() {
+        let mut rom = vec![0u8; 0x8000];
+        // SEI; loop: DEC $10; LDA $9000; STA $11; BRA loop
+        rom[..10].copy_from_slice(&[0x78, 0xC6, 0x10, 0xAD, 0x00, 0x90, 0x85, 0x11, 0x80, 0xF7]);
+        rom[0x1000] = 0x22;
+        rom[0x7FD8] = 3;
+        rom[0x7FFC..0x7FFE].copy_from_slice(&0x8000u16.to_le_bytes());
+        let mut m = test_machine(rom.clone());
+        m.reset();
+        m.run_frame();
+        let plain = m.save();
+        let code = |addr, value| Code { addr, value };
+        m.set_cheats(&[
+            code(0x7E0123, 0x63), code(0x000124, 0x64), code(0x7F0000, 0x65), code(0x700010, 0x66),
+            // The same ROM byte twice, by two of its addresses.
+            code(0x009000, 0x33), code(0x809000, 0x44),
+        ]);
+        assert_eq!(m.cart.rom_id, Cartridge::from_image(&rom).unwrap().rom_id, "saves still fit");
+        m.wram[0x123] = 1;
+        m.run_frame();
+        assert_eq!((m.wram[0x123], m.wram[0x124], m.wram[0x1_0000], m.cart.sram[0x10]), (0x63, 0x64, 0x65, 0x66));
+        assert_eq!(m.wram[0x11], 0x44);
+        // What the game writes does not last beyond the frame.
+        m.wram[0x123] = 1;
+        m.run_frame();
+        assert_eq!(m.wram[0x123], 0x63);
+        // A state from before loads, and the cheats go on.
+        m.load(&plain).unwrap();
+        m.run_frame();
+        assert_eq!((m.wram[0x123], m.wram[0x11]), (0x63, 0x44));
+        m.set_cheats(&[]);
+        assert_eq!(m.cart.rom, rom);
+        m.wram[0x123] = 1;
+        m.run_frame();
+        assert_eq!((m.wram[0x123], m.wram[0x11]), (1, 0x22));
+    }
+
+    /// The SA-1's two memories are not where other cartridges have RAM.
+    #[test]
+    fn cheats_reach_the_memory_of_the_sa1() {
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x7FC0..0x7FD5].copy_from_slice(b"SA-1 TEST            ");
+        rom[0x7FD5..0x7FD9].copy_from_slice(&[0x23, 0x35, 10, 5]);
+        let mut m = test_machine(rom);
+        m.set_cheats(&[Code { addr: 0x003010, value: 7 }, Code { addr: 0x400123, value: 8 }]);
+        m.run_frame();
+        assert_eq!((m.map_read(0x003010), m.cart.sram[0x123]), (7, 8));
     }
 
     /// LoROM save RAM at $70:0000 for the CPU and for DMA.

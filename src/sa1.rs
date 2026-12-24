@@ -117,6 +117,11 @@ impl Sa1 {
         self.map_rom(cart);
     }
 
+    /// The byte of I-RAM at `off`, for a cheat.
+    pub fn iram_byte(&mut self, off: usize) -> &mut u8 {
+        &mut self.chip.iram[off & 0x7FF]
+    }
+
     fn map_rom(&self, cart: &mut Cartridge) {
         cart.set_rom_blocks([0x20, 0x21, 0x22, 0x23].map(|r| self.chip.regs[r]));
     }

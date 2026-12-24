@@ -47,6 +47,9 @@ is the only place that connects the blocks:
 - `rewind`: the last 15 seconds of play. The newest snapshot is whole; each
   older one is the bytes in which it differs from the next. Snapshots leave
   the picture out, so a step back runs one frame to draw it.
+- `cheat`: reads cheat codes, and keeps a game's list and its menu for both
+  apps. `Machine::set_cheats` writes the RAM ones before every frame and
+  changes the ROM image for the others, until the next call.
 - `video`: the picture filters. `pace`: the frame-rate cap and speeds.
 - `ui`: the self-drawn launcher, ROM browser, pause menu, save slots, settings
   and live audio. Widgets and the 5x7 font are in-crate. `ui::app` is a state

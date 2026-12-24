@@ -96,6 +96,7 @@ ignores both files.
 | `--load-state PATH` | Load a save state before running (the ROM must match) |
 | `--save-ram PATH` | Write the battery save after the last frame |
 | `--load-ram PATH` | Load a battery save before reset |
+| `--cheat CODE` | Use a cheat code: `7E0DBE63` or `DD62-6D61`. Can be given again |
 | `--quiet` | Suppress progress output |
 | `--version`, `-V` | Print the version |
 

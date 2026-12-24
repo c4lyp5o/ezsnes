@@ -5,6 +5,7 @@
 
 pub mod apu;
 pub mod cartridge;
+pub mod cheat;
 pub mod cli;
 pub mod cx4;
 pub mod dsp;

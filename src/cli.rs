@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::cheat::Cheats;
 use crate::video::Filter;
 
 pub const USAGE: &str = "\
@@ -29,6 +30,8 @@ OPTIONS:
     --load-state <PATH>  Load a save state before running (ROM must match)
     --save-ram <PATH>   Write the battery save (SRAM) after the last frame
     --load-ram <PATH>   Load a battery save before reset
+    --cheat <CODE>      Use a cheat code, 7E0DBE63 (Action Replay, GameShark)
+                        or DD62-6D61 (Game Genie). Can be given again
     --quiet             Suppress progress output
     --version, -V       Print the version
     --help, -h          Show this help
@@ -51,6 +54,7 @@ pub struct Options {
     pub save_ram: Option<PathBuf>,
     pub load_ram: Option<PathBuf>,
     pub filter: Filter,
+    pub cheats: Cheats,
 }
 
 impl Options {
@@ -70,6 +74,7 @@ impl Options {
         let mut save_ram = None;
         let mut load_ram = None;
         let mut filter = Filter::Nearest;
+        let mut cheats = Cheats::default();
 
         let mut it = args.into_iter().peekable();
         while let Some(a) = it.next() {
@@ -114,6 +119,10 @@ impl Options {
                         format!("unknown filter {name}; use nearest, scale2x, xbr, fsr, crt or ntsc")
                     })?
                 }
+                "--cheat" => {
+                    let code = next(&mut it, "--cheat")?;
+                    cheats.add(&code, "").map_err(|e| format!("--cheat {code}: {e}"))?
+                }
                 "--quiet" => quiet = true,
                 "--version" | "-V" => {
                     println!("ezsnes {}", env!("CARGO_PKG_VERSION"));
@@ -126,7 +135,7 @@ impl Options {
                 other => return Err(format!("unknown option: {other}")),
             }
         }
-        Ok(Options { rom, frames, dump, dump_scale, window, ui, scale, quiet, fps, save_state, load_state, wav, save_ram, load_ram, filter })
+        Ok(Options { rom, frames, dump, dump_scale, window, ui, scale, quiet, fps, save_state, load_state, wav, save_ram, load_ram, filter, cheats })
     }
 }
 
@@ -147,6 +156,9 @@ mod tests {
         let o = parse("--rom a.sfc --filter xbr --load-ram in.sav --save-ram out.sav").unwrap();
         assert_eq!(o.filter, Filter::Xbr);
         assert_eq!((o.load_ram, o.save_ram), (Some("in.sav".into()), Some("out.sav".into())));
+        let o = parse("--cheat 7E0DBE63 --cheat C222-D4DD").unwrap();
+        assert_eq!(o.cheats.codes().len(), 2);
+        assert!(parse("--cheat 7E0DBE").unwrap_err().contains("Not a code"));
         assert!(parse("--filter hq9x").unwrap_err().contains("unknown filter hq9x"));
     }
 

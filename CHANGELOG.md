@@ -26,6 +26,8 @@
 - Quick save and load (F5, F9), F12 for a screenshot, P for the menu, and
   Backspace as a second Select key.
 - `--save-ram`, `--load-ram` and `--version`.
+- Cheats: Pro Action Replay, GameShark and Game Genie codes, a list for each
+  game, on computers and Android. `--cheat` on the command line.
 
 ### Changed
 

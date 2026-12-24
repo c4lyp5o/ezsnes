@@ -13,6 +13,7 @@ use super::audio::Sound;
 use super::gamepad::Gamepads;
 use super::pad::{self, PadButtons};
 use super::{config::{self, Config}, draw::{self, color}, fb::Framebuffer, widgets::{Browser, Event, Menu, Pick, UiKey}};
+use crate::cheat::{Cheats, Choice};
 use crate::frame::{Frame, HEIGHT};
 use crate::pace::{Pacer, next_speed, speed_label};
 use crate::ppu::HIRES_W;
@@ -67,15 +68,15 @@ enum Launch { Browse, Recent(PathBuf), LoadState, Size, Filter, Controls, Quit }
 
 /// What a pause-menu item does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pause { Resume, Reset, Save, Load, Screenshot, Status, Sound, Speed, Cap, Size, Filter, Controls, Launcher, Quit }
+enum Pause { Resume, Reset, Save, Load, Screenshot, Status, Sound, Speed, Cap, Size, Filter, Cheats, Controls, Launcher, Quit }
 
 /// The pause menu, in order.
-const PAUSE: [Pause; 14] = [
-    Pause::Resume, Pause::Save, Pause::Load, Pause::Screenshot, Pause::Speed, Pause::Filter, Pause::Size,
+const PAUSE: [Pause; 15] = [
+    Pause::Resume, Pause::Save, Pause::Load, Pause::Cheats, Pause::Screenshot, Pause::Speed, Pause::Filter, Pause::Size,
     Pause::Sound, Pause::Status, Pause::Cap, Pause::Controls, Pause::Reset, Pause::Launcher, Pause::Quit,
 ];
 
-enum Screen { Launcher, Browser(Box<Browser>), Running, Paused, Slots { save: bool }, Help }
+enum Screen { Launcher, Browser(Box<Browser>), Running, Paused, Slots { save: bool }, Help, Cheats, TypeCheat(String) }
 
 /// One thing the player did in a menu.
 #[derive(Clone, Copy)]
@@ -104,6 +105,8 @@ struct App {
     launch: Vec<Launch>,
     pause: Menu,
     slots: Menu,
+    cheats: Cheats,
+    cheat_menu: Menu,
     directory: PathBuf,
     cfg: Config,
     /// `ui.conf`; `None` keeps settings in memory only (tests).
@@ -141,6 +144,7 @@ impl App {
             launcher: Menu::new("Start", Vec::new()), launch: Vec::new(),
             pause: Menu::new("Paused", Vec::new()),
             slots: Menu::new("Save state", Vec::new()),
+            cheats: Cheats::default(), cheat_menu: Menu::new("Cheats", Vec::new()),
             directory, config_path, message: String::new(), message_at: now, quit: false,
             rewind: Rewind::new(), sample_buf: Vec::new(),
             pacer: Pacer::new(cfg.fps()), boost: 1, fast: false, rewinding: false,
@@ -194,6 +198,7 @@ impl App {
             Pause::Cap => format!("FPS cap: {}", cap_label(self.cfg.fps_cap)),
             Pause::Size => size_label(self.cfg.scale),
             Pause::Filter => format!("Filter: {}", self.cfg.filter.label()),
+            Pause::Cheats => "Cheats...".into(),
             Pause::Controls => "Controls".into(),
             Pause::Launcher => "Return to launcher".into(),
             Pause::Quit => "Quit".into(),
@@ -240,6 +245,13 @@ impl App {
                 Err(e) => return Err(format!("{}: {e}", battery.display())),
             }
         }
+        // A list that cannot be read must not be replaced by an empty one.
+        self.cheats = match std::fs::read(sidecar(path, &machine, "cheats")) {
+            Ok(text) => Cheats::from_text(&String::from_utf8_lossy(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Cheats::default(),
+            Err(e) => return Err(format!("Cheats not read: {e}")),
+        };
+        machine.set_cheats(&self.cheats.codes());
         machine.reset();
         self.rewind.clear();
         self.battery.clone_from(&machine.cart.sram);
@@ -269,6 +281,25 @@ impl App {
             self.battery.clone_from(&m.cart.sram);
         }
         Ok(())
+    }
+    fn show_cheats(&mut self) {
+        self.cheat_menu.title = self.cheats.title().into();
+        self.cheat_menu.set_items(self.cheats.items());
+        self.screen = Screen::Cheats;
+    }
+    /// The list changed: use it, keep it and show it.
+    fn cheats_changed(&mut self) {
+        if let (Some(m), Some(path)) = (&mut self.machine, &self.rom_path) {
+            m.set_cheats(&self.cheats.codes());
+            if let Err(e) = write(&sidecar(path, m, "cheats"), self.cheats.to_text().as_bytes()) {
+                self.say(format!("Cheats not saved: {e}"));
+            }
+        }
+        self.show_cheats();
+    }
+    /// A letter typed while a new cheat is asked for.
+    fn typed(&mut self, c: char) {
+        if let Screen::TypeCheat(text) = &mut self.screen && text.len() < 60 { text.push(c); }
     }
     fn slot_path(&self, slot: usize) -> Option<PathBuf> {
         let m = self.machine.as_ref()?;
@@ -432,6 +463,30 @@ impl App {
                     Event::None => self.screen = Screen::Slots { save },
                 }
             }
+            Screen::Cheats => {
+                match input.menu(&mut self.cheat_menu) {
+                    Event::Activate(i) => match self.cheats.choose(i) {
+                        Choice::Changed => self.cheats_changed(),
+                        Choice::Add => self.screen = Screen::TypeCheat(String::new()),
+                        Choice::Nothing => self.show_cheats(),
+                    },
+                    Event::Cancel => if self.cheats.back() { self.show_cheats() } else { self.screen = Screen::Paused },
+                    Event::None => self.screen = Screen::Cheats,
+                }
+            }
+            Screen::TypeCheat(mut text) => match input {
+                Input::Key(UiKey::Escape) => self.show_cheats(),
+                Input::Key(UiKey::Enter) => {
+                    // The code ends at the first space.
+                    let (code, name) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+                    match self.cheats.add(code, name) {
+                        Ok(()) => self.cheats_changed(),
+                        Err(e) => { self.say(e); self.screen = Screen::TypeCheat(text); }
+                    }
+                }
+                Input::Key(UiKey::Back) => { text.pop(); self.screen = Screen::TypeCheat(text); }
+                _ => self.screen = Screen::TypeCheat(text),
+            },
             Screen::Help => {
                 let close = matches!(input, Input::Key(_) | Input::Mouse { clicked: true, .. });
                 self.screen = match (close, self.machine.is_some()) {
@@ -469,6 +524,7 @@ impl App {
             }
             Pause::Size => self.next_size(),
             Pause::Filter => self.next_filter(),
+            Pause::Cheats => { self.cheats.open(); self.cheat_menu.selected = 0; self.show_cheats(); }
             Pause::Controls => self.screen = Screen::Help,
             Pause::Launcher => match self.flush_battery() {
                 Ok(()) => {
@@ -561,7 +617,7 @@ impl App {
         self.machine.as_ref()?;
         match self.screen {
             Screen::Running => Some(false),
-            Screen::Paused | Screen::Slots { .. } | Screen::Help => Some(true),
+            Screen::Paused | Screen::Slots { .. } | Screen::Help | Screen::Cheats | Screen::TypeCheat(_) => Some(true),
             Screen::Launcher | Screen::Browser(_) => None,
         }
     }
@@ -582,6 +638,8 @@ impl App {
             Screen::Browser(b) => b.draw(fb, 2),
             Screen::Paused => self.pause.draw(fb, PAUSE.len(), 2, true),
             Screen::Slots { .. } => self.slots.draw(fb, SLOTS, 2, true),
+            Screen::Cheats => self.cheat_menu.draw(fb, 14, 2, true),
+            Screen::TypeCheat(text) => draw_typing(fb, text),
             Screen::Help => draw_help(fb),
             Screen::Running => if self.cfg.status { self.draw_status(fb) },
         }
@@ -634,6 +692,22 @@ impl App {
             None => app,
         }
     }
+}
+
+/// The line being typed, and what to type.
+fn draw_typing(fb: &mut Framebuffer, text: &str) {
+    // Keep the end in sight: that is where the next letter goes.
+    let from = text.len().saturating_sub(34);
+    let lines = [
+        format!("{}_", &text[from..]), String::new(),
+        "Type a code, then a name if you like:".into(),
+        "7E0DBE62 Always 99 lives".into(), String::new(),
+        "Enter: add    Esc: cancel".into(),
+    ];
+    let mut menu = Menu::new("Add a code", lines.to_vec());
+    menu.highlight = false;
+    menu.min_width = draw::text_width("Type a code, then a name if you like:", 2);
+    menu.draw(fb, 6, 2, true);
 }
 
 fn draw_help(fb: &mut Framebuffer) {
@@ -698,6 +772,21 @@ fn ui_key(key: Key) -> Option<UiKey> { Some(match key {
     Key::Enter | Key::NumPadEnter => UiKey::Enter, Key::Backspace => UiKey::Back,
     Key::Escape => UiKey::Escape, _ => return None,
 }) }
+
+/// The letter on a key, for typing a cheat.
+fn letter(key: Key, shift: bool) -> Option<char> {
+    match key {
+        Key::Space => return Some(' '),
+        Key::Minus | Key::NumPadMinus => return Some('-'),
+        Key::Equal | Key::NumPadPlus => return Some('+'),
+        _ => {}
+    }
+    // Their names: "A", "Key0", "NumPad0".
+    let name = format!("{key:?}");
+    let name = name.trim_start_matches("NumPad").trim_start_matches("Key");
+    let c = name.chars().next().filter(|c| name.len() == 1 && c.is_ascii_alphanumeric())?;
+    Some(if shift { c } else { c.to_ascii_lowercase() })
+}
 
 /// The SNES pad from the keyboard.
 fn keyboard_pad(win: &Window) -> u16 {
@@ -827,7 +916,11 @@ fn window_loop(app: &mut App) -> Result<(), String> {
         } else {
             // Escape does not repeat: held, it would open and close menus.
             let keys = win.get_keys_pressed(KeyRepeat::Yes).into_iter().filter(|&k| k != Key::Escape || once(k));
-            for key in keys.filter_map(ui_key).chain(held.menu_keys(before)) {
+            let shift = win.is_key_down(Key::LeftShift) || win.is_key_down(Key::RightShift);
+            for key in keys.filter(|&k| match letter(k, shift) {
+                Some(c) => { app.typed(c); false }
+                None => true,
+            }).collect::<Vec<_>>().into_iter().filter_map(ui_key).chain(held.menu_keys(before)) {
                 if !matches!(app.screen, Screen::Running) { app.key(key); }
             }
             if let Some(input) = pointer && !matches!(app.screen, Screen::Running) { app.input(input); }
@@ -926,6 +1019,57 @@ mod tests {
         assert!(fresh.load(&path).unwrap_err().contains("battery"));
         assert!(fresh.machine.is_none());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test] fn cheats_are_typed_used_and_kept_for_their_game() {
+        let (dir, path) = fixture("game.sfc", false);
+        let mut app = App::new(dir.clone());
+        app.load(&path).unwrap();
+        app.key(UiKey::Escape);
+        choose(&mut app, Pause::Cheats);
+        app.key(UiKey::Enter); // the only item adds one
+        assert!(matches!(app.screen, Screen::TypeCheat(_)));
+        "7e012".chars().for_each(|c| app.typed(c));
+        app.key(UiKey::Enter);
+        assert!(app.message.contains("Not a code") && matches!(&app.screen, Screen::TypeCheat(t) if t == "7e012"));
+        "345 all of it".chars().for_each(|c| app.typed(c));
+        app.key(UiKey::Back);
+        app.key(UiKey::Enter);
+        assert_eq!(app.cheat_menu.items[0], "[x] all of i");
+        frame(&mut app);
+        assert_eq!(app.machine.as_ref().unwrap().wram[0x123], 0x45);
+        app.draw(&mut Framebuffer::new(W, H));
+        // The next start has it; another game does not.
+        let mut again = App::new(dir.clone());
+        again.load(&path).unwrap();
+        frame(&mut again);
+        assert_eq!(again.machine.as_ref().unwrap().wram[0x123], 0x45);
+        let other = dir.join("other.sfc");
+        std::fs::copy(&path, &other).unwrap();
+        again.load(&other).unwrap();
+        assert!(again.cheats.codes().is_empty());
+        // Off, and then away.
+        app.key(UiKey::Enter);
+        assert_eq!(app.cheat_menu.items[0], "[ ] all of i");
+        app.machine.as_mut().unwrap().wram[0x123] = 1;
+        frame(&mut app);
+        assert_eq!(app.machine.as_ref().unwrap().wram[0x123], 1);
+        app.key(UiKey::Up);
+        app.key(UiKey::Enter);
+        assert_eq!(app.cheat_menu.title, "Remove which?");
+        app.key(UiKey::Home);
+        app.key(UiKey::Enter);
+        assert_eq!(app.cheat_menu.items, ["Add a code..."]);
+        app.key(UiKey::Escape);
+        assert!(matches!(app.screen, Screen::Paused));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test] fn keys_have_their_letters() {
+        let keys = [Key::A, Key::Key0, Key::NumPad7, Key::Minus, Key::Space, Key::Equal, Key::Enter, Key::F5, Key::Up];
+        let typed: Vec<_> = keys.into_iter().map(|k| letter(k, false)).collect();
+        assert_eq!(typed, [Some('a'), Some('0'), Some('7'), Some('-'), Some(' '), Some('+'), None, None, None]);
+        assert_eq!(letter(Key::A, true), Some('A'));
     }
 
     #[test] fn slots_screenshots_and_sidecars_never_collide() {

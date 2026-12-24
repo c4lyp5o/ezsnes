@@ -51,6 +51,7 @@ fn run() -> Result<(), String> {
     }
 
     let mut machine = Machine::new(cart);
+    machine.set_cheats(&opts.cheats.codes());
     machine.reset();
 
     if let Some(path) = &opts.load_state {

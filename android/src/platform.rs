@@ -1,5 +1,6 @@
 //! The Android side: the event loop, input translation, the window, sound
-//! and the two calls into `EzActivity` (Java) for the file picker.
+//! and the calls into `EzActivity` (Java) for the file picker and the dialog
+//! that asks for a cheat code.
 
 use std::time::Duration;
 
@@ -100,9 +101,13 @@ fn android_main(android: AndroidApp) {
             log::info!("picked: {p:?}");
             app.picked(p);
         }
+        if app.waiting_for_cheat() && let Some(typed) = java::take_cheat(&android) {
+            app.typed_cheat(typed);
+        }
         for r in app.take_requests() {
             match r {
                 Request::OpenPicker => java::open_picker(&android),
+                Request::AskCheat { code, name } => java::ask_cheat(&android, &code, &name),
             }
         }
         if !resumed {
@@ -266,6 +271,27 @@ mod java {
 
     pub fn open_picker(android: &AndroidApp) {
         with_activity(android, |env, a| env.call_method(a, "openRom", "()V", &[]).map(drop));
+    }
+
+    pub fn ask_cheat(android: &AndroidApp, code: &str, name: &str) {
+        with_activity(android, |env, a| {
+            let (code, name) = (env.new_string(code)?, env.new_string(name)?);
+            let types = "(Ljava/lang/String;Ljava/lang/String;)V";
+            env.call_method(a, "askCheat", types, &[(&code).into(), (&name).into()]).map(drop)
+        });
+    }
+
+    /// The code and name typed, `Some(None)` when cancelled, once it is done.
+    pub fn take_cheat(android: &AndroidApp) -> Option<Option<(String, String)>> {
+        with_activity(android, |env, a| {
+            let v = env.call_method(a, "takeCheat", "()Ljava/lang/String;", &[])?.l()?;
+            if v.is_null() {
+                return Ok(None);
+            }
+            let s: String = env.get_string(&JString::from(v))?.into();
+            Ok(Some(s.split_once('\n').map(|(code, name)| (code.to_string(), name.to_string()))))
+        })
+        .flatten()
     }
 
     /// The picker's answer once it has one.

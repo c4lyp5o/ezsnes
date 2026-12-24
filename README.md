@@ -17,6 +17,7 @@ ezsnes does not come with any.
   slow parts.
 - **Keeps your progress.** In-game saves are kept as you play. Save states
   freeze the game at any moment, and Android carries on where you left off.
+- **Cheats.** Takes Action Replay, GameShark and Game Genie codes.
 - **Rewinds.** Hold a key to go back up to 15 seconds (on a computer).
 - **Picture filters.** Sharp pixels, smoothed pixel art (Scale2x, xBR), AMD
   FSR 1, an old TV (CRT) or a composite cable (NTSC).
@@ -177,6 +178,25 @@ speed. Each game starts at normal speed.
 - **Leaving Android keeps your place.** Next time, the game starts where you
   were.
 
+## Use cheat codes
+
+ezsnes takes Pro Action Replay codes (`7E0DBE63`, the format GameShark uses
+too) and Game Genie codes (`DD62-6D61`). Look for codes for your exact game: a
+Japanese or European version often needs other ones.
+
+1. Open the menu and choose **Cheats**, then **Add a code...**.
+2. Type the code. On Android you can paste it. If a cheat has several codes,
+   put a `+` between them.
+3. Give it a name if you like. On a computer, type it after the code:
+   `7E0DBE62 Always 99 lives`.
+4. Press **Enter**, or tap **Add**.
+
+You should see it in the list with an `[x]`: it is on. Choose it to switch it
+off or on. **Remove a code...** deletes one. Each game keeps its own list.
+
+A cheat can break a game, or end up in its save. Save a state first. If the game
+misbehaves, switch the cheat off and load that state.
+
 ## Change the picture
 
 Open the menu and choose **Filter**, or press **F2** on a computer.
@@ -202,6 +222,7 @@ never share saves.
 | --- | --- |
 | In-game saves | `<rom>.ezsnes-<id>.battery` |
 | Save states | `<rom>.ezsnes-<id>.slot1` to `slot4` |
+| Cheats | `<rom>.ezsnes-<id>.cheats`, a text file with one cheat per line |
 | Screenshots | `<rom>.ezsnes-<id>.screenshot-0.png` and up |
 | Settings | `%LOCALAPPDATA%\ezsnes\ui.conf` on Windows, `~/.config/ezsnes/ui.conf` on Linux and macOS |
 
@@ -223,6 +244,8 @@ them.
 | *Not a ROM this can run* (Android) | The same as the rows above. ezsnes does not keep the file. |
 | `state belongs to a different ROM` | A save state only loads into the game it was saved from. |
 | *No sound: none of pacat, pw-cat, aplay works here* (Linux) | Install your desktop's sound tools, for example `sudo apt install pulseaudio-utils`. |
+| *Not a code* | A code has eight digits from 0-9 and A-F, or four, a dash and four. Check for an O in place of a 0. |
+| A cheat does nothing | The code is for another version of the game, or it only counts from the start: choose **Reset game**. |
 | *Save RAM not written* | ezsnes cannot write next to the ROM. Move the game to a folder you can write to. |
 | Android: *App not installed* | An older ezsnes signed with another key is on the phone. Uninstall it first. This deletes its saves. |
 | The game runs slowly | Choose **Sharp pixels**, or a smaller **Window size**. |
